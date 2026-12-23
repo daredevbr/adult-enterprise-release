@@ -1,5 +1,12 @@
 # Adult Enterprise 0.5.0
 
+> [!IMPORTANT]
+> **Your game files stay yours.** We do not publish, host, distribute or link to Rockstar Games or Take-Two game files or assets. These mods and their installers do not edit or replace the official game executable or asset archives on disk. We don't know where you got your files and can't tell you where or how to get them. You must supply your own lawfully obtained copy.
+>
+> The mods change behavior while the game runs. They write mod files and settings. Work Issues can also record progress through VISE and affect in-game earnings. Back up your saves before playing. Our own contributions are original. Adult Enterprise builds on OStimGTA, and licensed code and components remain credited to their authors. We're independent, with no official affiliation or endorsement. We don't support piracy or intellectual property infringement.
+
+Building this exact release? Use the [v0.5.0 source snapshot](https://github.com/daredevbr/adult-enterprise-release/tree/v0.5.0). This front page includes an extra notice for players.
+
 **One scene engine. One inbox. Your call.** Take the camera for a spin, find a scene that works with the space you're in, or let a companion mod handle the invitation. Adult Enterprise (AE) looks after playback, alignment and control. Onlygram keeps messages from compatible mods in one place.
 
 [Download for Windows x64](https://github.com/daredevbr/adult-enterprise-release/releases/tag/v0.5.0) · [Animation guide](ANIMATIONS.md) · [Controls](CONTROLS.md) · [Work Issues](https://github.com/daredevbr/work-issues-release/releases/tag/v0.5.0)
