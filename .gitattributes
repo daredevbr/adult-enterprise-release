@@ -1,0 +1,10 @@
+# Keep the exact build inputs on every checkout.
+* -text
+*.md diff
+*.py diff
+*.cs diff
+*.c diff
+*.cpp diff
+*.h diff
+*.hpp diff
+*.inl diff
