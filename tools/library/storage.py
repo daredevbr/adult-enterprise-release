@@ -9,7 +9,7 @@ import re
 import shutil
 import uuid
 
-from game import check_game, exists, stopped
+from game import check_game, exists, paired, stopped
 from packs import HEX, clean_name, folder_files, regular, require, file_hash, tree_hash, loads
 
 FOLDERS = ("animations", "data", "icons", "sounds", "translations", "pack-credits")
@@ -110,6 +110,8 @@ class Store:
     def __init__(self, root):
         self.root = root
         self.base = check_game(root)
+        self.location = str(self.base.relative_to(root))
+        self.read_only = paired(root)
         self.home = root / "AdultEnterprise.Library"
         self.pending = self.home / "pending.json"
         self.sources = self.home / "sources"
@@ -119,6 +121,9 @@ class Store:
                 regular(p, True)
 
     def status(self):
+        if self.read_only:
+            require(not exists(self.pending), "Resolve the interrupted library before using the paired installation.")
+            return dict(status="paired", packs=[], restore=False)
         if exists(self.pending):
             return dict(status="interrupted", packs=[], restore=True)
         state = receipt(self.base)
@@ -129,7 +134,12 @@ class Store:
             return dict(status="unmanaged", packs=[], restore=False)
         return dict(status="empty", packs=[], restore=False)
 
+    def writable(self):
+        require(not self.read_only and not paired(self.root),
+                "This pair is read-only. Restore it with its own manager before switching to AE 0.5.1.")
+
     def begin(self, replace=False):
+        self.writable()
         stopped()
         require(not exists(self.pending), "Finish recovery first.")
         state = receipt(self.base)
@@ -171,7 +181,7 @@ class Store:
         save_json(stage / RECEIPT, dict(schema=1, id=tx.name, packs=packs,
                   created=datetime.now(timezone.utc).isoformat(), summary=summary, digests=staged))
         new = {**staged, RECEIPT: stamp(stage / RECEIPT)}
-        data = dict(schema=1, id=tx.name, old=old, new=new)
+        data = dict(schema=1, id=tx.name, old=old, new=new, location=self.location)
         save_json(tx / "operation.json", data)
         require(stamps(self.base) == old, "The library changed during conversion. Nothing was replaced.")
         self.check_before_move(tx)
@@ -197,11 +207,13 @@ class Store:
     def check_before_move(self, tx):
         stopped()
         require(check_game(self.root) == self.base, "The deployment path changed.")
+        self.writable()
         for p in (self.home, self.history, tx, tx / "old", tx / "new"):
             regular(p, True)
         new_directory(self.base)
 
     def restore(self, recovery=False, interrupt=None):
+        self.writable()
         stopped()
         require(bool(exists(self.pending)) == recovery, "The pending operation changed. Refresh the folder.")
         tx_id = valid_id(read_json(self.pending)["id"] if recovery else
@@ -211,6 +223,8 @@ class Store:
             regular(p, True)
         data = read_json(tx / "operation.json")
         require(data["id"] == tx_id and not exists(tx / "restored.json"), "Incorrect backup identity.")
+        require(data.get("location", self.location) == self.location,
+                "The VISE plugins folder changed. Restore the original plugins_dir before recovery.")
         if recovery:
             require(data == read_json(self.pending), "Inconsistent recovery record.")
         else:

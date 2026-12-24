@@ -4,7 +4,7 @@ AE can run its own scenes or play one for another mod. In free roam, make sure t
 
 ## Standalone scenes
 
-Default keys below use a US keyboard. On a different layout, check your bindings in the menu or `mods/AdultEnterprise.ini` after the first launch.
+Default keys below use a US keyboard. On a different layout, check your bindings in the menu or `plugins/AdultEnterprise.ini` (under `bin` on More Better, or in your configured plugin directory) after the first launch.
 
 | Press | What it does |
 |---|---|
@@ -37,6 +37,6 @@ Open the phone with **D-pad Up**. The VISE keyboard plugin maps that to **Up Arr
 | Turn a page of longer text | LB or RB | Page Up or Page Down |
 | Change language when offered | X | Tab |
 
-With [Work Issues](https://github.com/daredevbr/work-issues-release/blob/v0.5.0/GUIDE.md), finish **Boobie Time** first. Open Boobie's chat as Lucia in free roam. Read the three parts, then choose **Open QoS** to find a club. Delights also needs **First Impressions** and an open venue. Use the desk prompt, hold **D-pad Right** on its own for about half a second or press **U**. During a dance, **X** changes the move and **A** ends it. During a hug or kiss, **A** cancels.
+With [Work Issues](https://github.com/daredevbr/work-issues-release/blob/v0.5.1/GUIDE.md), finish **Boobie Time** first. Open Boobie's chat as Lucia in free roam. Read the three parts, then choose **Open QoS** to find a club. Delights also needs **First Impressions** and an open venue. Use the desk prompt, hold **D-pad Right** on its own for about half a second or press **U**. During a dance, **X** changes the move and **A** ends it. During a hug or kiss, **A** cancels.
 
 For an Extra, leave any submenu first. On the main scene panel hold **D-pad Left** alone for one second, or press **End**. Give the mod a moment to finish and return control. An ordinary Back press in a submenu only takes you up one level.

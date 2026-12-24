@@ -1,4 +1,4 @@
-# Build 0.5.0 from source
+# Build 0.5.1 for LARP from source
 
 This is a build guide for developers. For a normal install, start with [the player guide](README.md). Building or testing here doesn't install anything and requires no game files, runner, animation library or Skyrim installation.
 
@@ -21,6 +21,7 @@ py -3.14 -m venv .venv
 $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install -r requirements-build.txt
 & $python -I -B -X utf8 tests/test_library.py
+& $python -I -B -X utf8 tests/test_distribution.py
 & $python -B -X utf8 build.py
 ```
 
@@ -34,10 +35,10 @@ cmake --build out/native --config Release --parallel 3
 Get-FileHash out/native/Release/AdultEnterprise.asi -Algorithm SHA256
 ```
 
-Official 0.5.0 expects `46342cd93b0c6ae5d5d566314e64c3bd2bb0ef30604589b5f894a647245b4017` for the module. Builds with another compiler or SDK may differ. `build.py` checks the exact release module, manifest and public headers before packaging. If the package step stops, compare the toolchain and the file hashes. The native build can still be inspected independently.
+Package **0.5.1** ships the original **0.5.0** native module and descriptor. Release numbering for the tools and the plugin is intentionally separate. This preserves the scene and phone APIs. The default manual ZIP places the module and descriptor under `plugins/`. You can also pass `--binaries <folder>` containing that exact pair to `build.py` to package it without recompiling. The official build expects `46342cd93b0c6ae5d5d566314e64c3bd2bb0ef30604589b5f894a647245b4017` for the module. Builds with another compiler or SDK may differ. `build.py` checks the exact release module, manifest and public headers before packaging. If the package step stops, compare the toolchain and the file hashes. The native build can still be inspected independently.
 
 ## Working on a fork
 
 Choose your own version and regenerate the metadata for your build. Include any new source files in `source-list.txt`. Update the checks in `build.py` and `tools/library/game.py` and review every consumer that checks the provider identity. A shared ABI number alone doesn't guarantee compatibility. Keep your own builds and libraries separate from an existing installation. Never ship the player's game data, converted assets or backups.
 
-The optional two-mod archive on the release page combines the two manual distributions. [Work Issues has its own source and build guide](https://github.com/daredevbr/work-issues-release/blob/v0.5.0/BUILD.md). The code licenses, credits and third-party notices are in [NOTICE.md](NOTICE.md) and the files it references.
+The optional two-mod archive on the release page combines the two manual distributions. [Work Issues has its own source and build guide](https://github.com/daredevbr/work-issues-release/blob/v0.5.1/BUILD.md). The code licenses, credits and third-party notices are in [NOTICE.md](NOTICE.md) and the files it references.

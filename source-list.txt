@@ -97,6 +97,7 @@ src/skeleton_engine.h
 src/smh_hooks.h
 src/ui_overlay.h
 src/undress_metaped.h
+tests/test_distribution.py
 tests/test_library.py
 third_party/vise/LICENSE
 third_party/vise/README.md
@@ -115,6 +116,7 @@ tools/library/window.py
 tools/manager/Catalog.cs
 tools/manager/Files.cs
 tools/manager/Json.cs
+tools/manager/Layout.cs
 tools/manager/Library.cs
 tools/manager/Player.cs
 tools/manager/Program.cs

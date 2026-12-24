@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Synthetic pack and crash tests. No game files or actual animation data."""
 from pathlib import Path
+import hashlib
+import json
 import os
 import stat
 import sys
@@ -11,6 +13,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/library"))
 
 import game
+import library
 import packs
 import storage
 from packs import Problem
@@ -37,6 +40,161 @@ class Lab(TestCase):
 
     def install(self, files, dest="out", base=True):
         return packs.import_pack(self.archive(files), self.root / dest, base=base)
+
+
+class Larp(Lab):
+    """Exercise the real selection and lock code with data-only runtime headers."""
+    def setUp(self):
+        super().setUp()
+        self.runtime = self.root / "bin"
+        self.plugins = self.runtime / "plugins"
+        self.ini = self.runtime / "vise.ini"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "LOCALAPPDATA": str(self.root / "local"), "LARP_MODS_DIR": str(self.root / "custom")
+        }))
+        for folder, table in ((self.runtime, game.HOST), (self.plugins, game.AE)):
+            self.enterContext(mock.patch.dict(table))
+            for name in table:
+                p = folder / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                data = name.encode()
+                p.write_bytes(data)
+                table[name] = hashlib.sha256(data).hexdigest()
+        self.ini.write_bytes(b"[vise]\r\n")
+        self.header = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86" + bytes(18)
+        (self.runtime / "larp.exe").write_bytes(self.header)
+        (self.root / "larp-launcher.exe").write_bytes(self.header)
+
+    def test_root_bin_and_multiple_variants(self):
+        (self.runtime / "larp-znver5.exe").write_bytes(self.header)
+        (self.plugins / "WorkIssues.asi").write_bytes(b"client")
+        for selected in (self.root, self.runtime):
+            with game.locked(selected) as runner:
+                store = storage.Store(runner)
+                self.assertEqual(store.base, self.plugins / "AdultEnterprise")
+                self.assertEqual(store.home, self.runtime / "AdultEnterprise.Library")
+                self.assertEqual(store.status()["status"], "empty")
+        self.assertFalse((self.root / "mods").exists())
+        self.assertFalse((self.runtime / "mods").exists())
+
+    def test_standalone_and_custom_plugins(self):
+        direct = self.root / "standalone"
+        self.runtime.rename(direct)
+        (direct / "larp.exe").rename(direct / "cnf-larp-avx.exe")
+        (direct / "vise.ini").write_bytes(
+            b"\xef\xbb\xbf[VISE]\nPlugins_Dir = extra\\AE plugins#comment\n[luau]\nplugins_dir=other\n")
+        folder = direct / "extra/AE plugins"
+        folder.parent.mkdir()
+        (direct / "plugins").rename(folder)
+        (folder / "AdultEnterprise/data").mkdir(parents=True)
+        with game.locked(direct) as runner:
+            store = storage.Store(runner)
+            self.assertEqual(store.base, folder / "AdultEnterprise")
+            self.assertEqual(store.status()["status"], "unmanaged")
+
+    def test_runner_ambiguity_and_invalid_header(self):
+        other = self.root / "larp.exe"
+        other.write_bytes(self.header)
+        for selected in (self.root, self.runtime):
+            with self.assertRaises(Problem):
+                library.execute("inspect", selected)
+        other.unlink()
+        exe = self.runtime / "larp.exe"
+        exe.rename(self.runtime / "larp-helper.exe")
+        with self.assertRaises(Problem):
+            library.execute("inspect", self.root)
+        exe.write_bytes(b"MZ")
+        with self.assertRaises(Problem):
+            library.execute("inspect", self.root)
+
+    def test_host_and_provider_pins(self):
+        for folder, table in ((self.runtime, game.HOST), (self.plugins, game.AE)):
+            for name in table:
+                with self.subTest(name=name):
+                    p = folder / name
+                    p.write_bytes(b"different")
+                    with self.assertRaises(Problem):
+                        game.check_game(self.runtime)
+                    p.write_bytes(name.encode())
+
+    def test_configuration_boundaries(self):
+        for value in ("../mods", "C:\\other", "AUX.txt", "mods", "scripts", "profiles", "AdultEnterprise.Library",
+                      "AE-WorkIssues-0.5.0", "AdultEnterprise.backup", "plugins\nplugins_dir=plugins"):
+            with self.subTest(value=value), self.assertRaises(Problem):
+                self.ini.write_text("[vise]\nplugins_dir=" + value)
+                game.plugin_folder(self.runtime)
+        for option in ("game_tick=fixed", "profiles_dir=alternate", "game_ui_phone=false",
+                       "game_ui_text=0", "enable_save_blob=0"):
+            with self.subTest(option=option), self.assertRaises(Problem):
+                self.ini.write_text("[vise]\n" + option)
+                game.plugin_folder(self.runtime)
+
+    def test_conflicting_copies_and_pending_pair(self):
+        for name in ("mods/AdultEnterprise.asi", "bin/mods/AdultEnterprise.manifest.json",
+                     "bin/plugins/OStimGTA.asi", "bin/compat/ViceHook.dll", "bin/xinput1_4_orig.dll",
+                     "local/larp/mods/AdultEnterprise.asi", "custom/WorkIssues.asi",
+                     "bin/AE-WorkIssues-0.5.0/pending.json"):
+            p = self.root / name
+            p.parent.mkdir(exist_ok=True, parents=True)
+            p.write_bytes(b"keep")
+            with self.subTest(name=name), self.assertRaises(Problem):
+                game.check_game(self.runtime)
+            self.assertEqual(p.read_bytes(), b"keep")
+            p.unlink()
+
+    def test_active_setup(self):
+        journal = self.runtime / "AdultEnterprise.backup/active.json"
+        journal.parent.mkdir()
+        prior = dict.fromkeys((*game.AE, "AdultEnterprise", "AdultEnterprise.ini"))
+        state = dict(schema=2, id="1"*32, version=game.VERSION, phase="active", plugins="plugins",
+                     prior=prior, sha256=game.AE | {"OStimGTA.asi": None},
+                     directories=game.directory_key(self.runtime, self.plugins))
+        journal.write_text(json.dumps(state))
+        self.assertEqual(library.execute("inspect", self.root)["status"], "empty")
+        for edit in (dict(schema=1), dict(phase="staging"), dict(plugins="other"),
+                     dict(sha256={}), dict(directories="0"*48)):
+            journal.write_text(json.dumps(state | edit))
+            with self.assertRaises(Problem):
+                game.check_game(self.runtime)
+
+    def test_paired_catalog_is_read_only(self):
+        pair = self.runtime / game.PAIR
+        parked = pair / "parked"
+        parked.mkdir(parents=True)
+        (self.plugins / "WorkIssues/locales").mkdir(parents=True)
+        for name in ("WorkIssues.ini", "locales/en.ini", "locales/pt-BR.ini"):
+            (self.plugins / "WorkIssues" / name).write_bytes(b"client-config")
+        client = self.plugins / "WorkIssues.asi"
+        client.write_bytes(b"client")
+        self.enterContext(mock.patch.object(game, "PAIR_CLIENT", packs.file_hash(client)))
+        proof = dict(schema=1, version="0.5.0",
+                     result=dict(floor=2, scenes=2, clips=4, gestures=["hug", "kiss"]))
+        for name, field in (("animations/manifest.json", "manifest"), ("data/contact_tracks.bin", "contact_map")):
+            item = self.plugins / "AdultEnterprise" / name
+            item.parent.mkdir(parents=True)
+            item.write_bytes(b"catalog")
+            proof[field] = packs.file_hash(item)
+        gestures = self.plugins / "AdultEnterprise/data/scenes/OStim/OStim2P/MF/sensual"
+        gestures.mkdir(parents=True)
+        for name in ("OStim2PStandingHugMF.json", "OStim2PStandingKissMF.json"):
+            (gestures / name).write_bytes(b"{}")
+        entries = {k: game.identity(self.plugins / k, "." not in k)
+                   for k in (*game.AE, "WorkIssues.asi", "AdultEnterprise", "WorkIssues")}
+        record = dict(schema=1, archive=game.PAIR_ARCHIVE, runner=game.identity(self.runtime),
+                      plugins=game.identity(self.plugins), parked=game.identity(parked), entries=entries,
+                      catalog=proof)
+        (pair / "pair.json").write_text(json.dumps(record))
+        self.assertEqual(library.execute("inspect", self.root)["status"], "paired")
+        with mock.patch.object(library, "verify_catalog", return_value={"clips": 1}):
+            self.assertEqual(library.execute("verify", self.root)["status"], "verified")
+        store = storage.Store(self.runtime)
+        for action in (store.begin, store.restore, lambda: store.restore(recovery=True)):
+            with self.assertRaisesRegex(Problem, "read-only"):
+                action()
+        self.assertFalse(store.home.exists())
+        item.write_bytes(b"changed")
+        with self.assertRaises(Problem):
+            library.execute("inspect", self.root)
 
 
 class Selection(Lab):

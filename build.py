@@ -12,7 +12,8 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.5.0"
+VERSION = "0.5.1"
+RUNTIME_VERSION = "0.5.0"  # This release updates the tools and file layout only.
 STEM = "AdultEnterprise-" + VERSION
 APP = "AE-Animation-Manager"
 TOOLS = ROOT / "tools/manager"
@@ -54,7 +55,7 @@ def check_module(path):
     require((sha(module), sha(manifest)) == (MODULE, DESCRIPTOR),
             "Different build. The official packages pin the tested module and manifest. See BUILD.md.")
     meta = json.loads(manifest)
-    require(meta["version"] == VERSION and meta["abi"] == 2 and meta["onlygramAbi"] == 1
+    require(meta["version"] == RUNTIME_VERSION and meta["abi"] == 2 and meta["onlygramAbi"] == 1
             and meta["sha256"] == MODULE and not meta.get("laboratory") and
             meta["sdkSha256"] == sha((ROOT / "include/ae/runtime.h").read_bytes()) and
             meta["onlygramSdkSha256"] == sha((ROOT / "include/ae/onlygram.h").read_bytes()),
@@ -133,7 +134,7 @@ def freeze(work, output):
 def zip_to(path, entries):
     with zipfile.ZipFile(path, "x") as archive:
         for name, content in sorted(entries.items()):
-            info = zipfile.ZipInfo(name, (2026, 12, 23, 0, 0, 0))
+            info = zipfile.ZipInfo(name, (2026, 12, 24, 0, 0, 0))
             info.create_system, info.external_attr = 0, 0x20
             archive.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
@@ -151,7 +152,7 @@ def sources():
 
 def package(binaries, src, output):
     check_module(binaries)
-    manual = {"mods/" + k: (binaries / k).read_bytes() for k in BASE_FILES}
+    manual = {"plugins/" + k: (binaries / k).read_bytes() for k in BASE_FILES}
     manual.update({k: src[k] for k in ("LICENSE", "NOTICE.md", "README.md", "ANIMATIONS.md",
                                        "CONTROLS.md", "third_party/vise/LICENSE")})
     zip_to(output / (STEM + "-Manual.zip"), manual)

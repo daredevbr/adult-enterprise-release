@@ -162,14 +162,14 @@ namespace AdultEnterprise.Setup
             string folder = Extended(root);
             DirectoryChain(folder);
 
-            Require(IsDirectory(Path.Combine(folder, "mods")), "unsafe_directory");
-            return root;
+            return Player.Runtime(root);
         }
 
         internal static void Stopped(string root)
         {
 
             Player.EnsureStopped(Process.GetProcessesByName);
+            Player.CheckRunners();
 
         }
 
@@ -203,6 +203,25 @@ namespace AdultEnterprise.Setup
                 }
 
                 return Bytes(stream, limit);
+            }
+        }
+
+        // Inspect only the PE header. Loading the image would run untrusted code.
+        internal static void RequireX64(string path)
+        {
+            Require(IsFile(path), "runner_required");
+            using (var stream = File.OpenRead(path))
+            using (var reader = new BinaryReader(stream))
+            {
+                FileInfoByHandle info;
+                Require(GetFileInformationByHandle(stream.SafeFileHandle, out info) && info.Links == 1,
+                        "unsafe_path");
+                Require(stream.Length >= 64 && reader.ReadUInt16() == 0x5a4d, "runner_required");
+                stream.Position = 60;
+                long offset = reader.ReadUInt32();
+                Require(offset >= 64 && offset <= stream.Length - 24, "runner_required");
+                stream.Position = offset;
+                Require(reader.ReadUInt32() == 0x4550 && reader.ReadUInt16() == 0x8664, "runner_required");
             }
         }
 

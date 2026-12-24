@@ -115,8 +115,8 @@ namespace AdultEnterprise.Setup
                 if (args.Length == 1 && args[0] == "--help")
                 {
 
-                    Console.WriteLine("Adult Enterprise " + Build.Version + "  |  Windows x64  |  Player edition");
-                    Console.WriteLine("AdultEnterprise-0.5.0-Setup.exe --version | --license");
+                    Console.WriteLine("Adult Enterprise " + Build.Version + "  |  Windows x64  |  LARP Player edition");
+                    Console.WriteLine("AdultEnterprise-" + Build.Version + "-Setup.exe --version | --license");
                     Console.WriteLine("  inspect  --root <folder>");
                     Console.WriteLine("  adopt    --root <folder> --confirm <confirmation> [--base-sha256 <hash>] [--copy-content]");
                     Console.WriteLine("  verify   --root <folder> --full");

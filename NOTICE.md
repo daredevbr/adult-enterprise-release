@@ -1,6 +1,8 @@
-# Adult Enterprise 0.5.0 • Notices and credits
+# Adult Enterprise 0.5.1 • Notices and credits
 
-Adult Enterprise is a modified, unofficial fork of [OStimGTA](https://github.com/charleskleinman/OStimGTA) by charleskleinman and contributors. Its original copyright and license notices apply. This build is distributed under the GNU GPL version 3 only, without warranty. See [LICENSE](LICENSE). Corresponding source is available in the same [release](https://github.com/daredevbr/adult-enterprise-release/releases/tag/v0.5.0).
+Adult Enterprise is a modified, unofficial fork of [OStimGTA](https://github.com/charleskleinman/OStimGTA) by charleskleinman and contributors. Its original copyright and license notices apply. This build is distributed under the GNU GPL version 3 only, without warranty. See [LICENSE](LICENSE). Corresponding source is available in the same [release](https://github.com/daredevbr/adult-enterprise-release/releases/tag/v0.5.1).
+
+On 24 December 2026, the installer, manual archives and library manager were adapted to the VISE plugin directory on LARP. The native plugin and its descriptor remain at 0.5.0.
 
 Our changes through 23 December 2026 include an independent module and storage layout, actor validation, playback and session control, the native client API, shared phone interface, Windows setup and local pack builder. The motion decoder, contact estimator and graph converter were adapted for offline conversion with validated inputs, local caching, change records and restoration. No service affiliation or upstream endorsement is implied.
 
@@ -10,7 +12,7 @@ The conversation icon and input and drawing techniques in `src/ae/game/phone_can
 
 ## VISE
 
-The two Game UI headers under `third_party/vise` come from VISE. The [MIT notice](third_party/vise/LICENSE) is included. This release targets the official Windows Runner Bundle 0.9.8 with the bundled compatibility bridge. Runtime DLLs are not included.
+The two Game UI headers under `third_party/vise` come from VISE. The [MIT notice](third_party/vise/LICENSE) is included. This release targets the official Windows Runner Bundle 0.9.10 with the bundled compatibility bridge. Runtime DLLs are not included.
 
 ## Upstream notices
 

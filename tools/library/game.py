@@ -6,20 +6,30 @@ from ctypes import wintypes as wt
 import hashlib
 import os
 from pathlib import Path
+import re
 import struct
 
 from packs import Problem, require, checked, regular, file_hash, loads, clean_name, folder_files
 
+VERSION = "0.5.1"
 AE = {
     "AdultEnterprise.asi": "46342cd93b0c6ae5d5d566314e64c3bd2bb0ef30604589b5f894a647245b4017",
     "AdultEnterprise.manifest.json": "dceeae5ac37cba520e627a09b532dbc4df7f5abb53489ac6dfc875fe6816b4b3",
 }
 HOST = {
-    "xinput1_4.dll": "08359304fa3d924b9d0a73d32f9c16ebe27b3843f3f2a52a190901f6ac3a843e",
-    "ViceHook.dll": "04768ef5b5bed125a4563e2d524cb4d3ae990cfa8bcb9552fb3d8cfa2518a68f",
-    "vise_core.dll": "8e641290aebf516e4e10d52fa46ba48d5a5fdf8c528e8936376d9a52ed12a1e4",
-    "vise-bundle.json": "e3cdf9c43cc3e041c176c94c3df8eff1ed917888427ce9ec2fb2a6254f7b8723",
+    "ViceHook.dll": "56adbc3049cd710e0d89271b681ff76ac324ab35db83f56a9ba964a218690f17",
+    "xinput1_4.dll": "3839e56216721ff74a2bb3bf916cc10f41640c7556aa20e382651d76c5fcfc0d",
+    "vise_core.dll": "1f0f980ab49d5ff4bcabae4640a5522fea93af3e78b51cf9c56e7c9fad50cbee",
+    "vise-bundle.json": "d102354842d1d2fe2fad90c002d84e1c9c5a41d40461d48d825fc6c80671a775",
+    "profiles/1.0.2.1.json": "4716aff968e8541f5920d983673c901961a6a1db96353110e928ff70d6bdfa22",
 }
+RUNNER = re.compile(r"(?:cnf-)?larp[a-z0-9_.-]*\.exe", re.I | re.ASCII)
+HELPER = re.compile("setup|launcher|install|crash|updat|helper|gpufixer", re.I)
+PAIR = "AE-WorkIssues-0.5.0"
+PAIR_ARCHIVE = "fe4bb6ae6f58c2814451e19af6586c1e43d63a8f3b0ebbdbfe68dfc12d34eefe"
+PAIR_CLIENT = "6f0f7aabb7ac7f2c765104a281ffd4593f88e33584456950383ee2abf0382a8d"
+RESERVED = {"mods", "profiles", "scripts", PAIR.lower(), "adultenterprise.library",
+            "adultenterprise.backup", "workissues.backup", "tmht.backup"}
 GESTURES = {"ostim2pstandinghugmf": "hug", "ostim2pstandingkissmf": "kiss"}
 
 
@@ -46,7 +56,8 @@ def stopped():
         require(ok, "Could not check if the game is closed.")
         advance = win("Process32NextW", wt.BOOL, wt.HANDLE, ct.POINTER(Process))
         while ok:
-            require(info.name.casefold() not in {"vodka.exe", "game_scarlett_master.exe", "larp.exe"},
+            require(not RUNNER.fullmatch(info.name) and
+                    info.name.casefold() not in {"vodka.exe", "game_scarlett_master.exe"},
                     "Close the game and launcher before changing the animation library.")
             ok = advance(snapshot, ct.byref(info))
         require(ct.get_last_error() == 18, "Can't finish checking running apps.")
@@ -72,7 +83,7 @@ def mutex(name):
 def canonical(folder):
     raw = Path(folder)
     require(raw.is_absolute() and len(raw.parts) > 1 and len(str(raw)) < 200,
-            "Choose the VODKA folder on a local disk, ideally with a short path.")
+            "Choose the LARP folder on a local disk, ideally with a short path.")
     for p in raw.parts[1:]:
         clean_name(p)
     checked(raw)
@@ -83,16 +94,51 @@ def canonical(folder):
     return root
 
 
+def binaries(folder):
+    if not exists(folder):
+        return []
+    checked(folder)
+    return [p for p in folder.iterdir() if RUNNER.fullmatch(p.name) and not HELPER.search(p.name)]
+
+
+def installation(root):
+    return root.parent if root.name.casefold() == "bin" else root
+
+
+def runtime(selected):
+    outer = installation(selected)
+    require(len(outer.parts) > 1, "Select a LARP installation on a local disk.")
+    hits = [(folder, files) for folder in (outer, outer / "bin") if (files := binaries(folder))]
+    require(len(hits) == 1 and selected in (outer, hits[0][0]),
+            "Select one LARP installation with a runtime in its root or bin folder.")
+    return hits[0]
+
+
+def check_runtime(root):
+    current, files = runtime(root)
+    require(current == root, "The selected runtime changed.")
+    for exe in files:
+        size = regular(exe).st_size
+        message = "An invalid runtime was found. Install a 64-bit LARP build."
+        with exe.open("rb") as stream:
+            header = stream.read(64)
+            offset = int.from_bytes(header[60:64], "little")
+            require(header[:2] == b"MZ" and 64 <= offset <= size - 24, message)
+            stream.seek(offset)
+            require(stream.read(6) == b"PE\x00\x00\x64\x86", message)
+
+
 @contextlib.contextmanager
 def locked(folder):
-    root = canonical(folder)
+    selected = canonical(folder)
+    root, _ = runtime(selected)
     keys = list(dict.fromkeys(hashlib.sha256(str(p).upper().encode("utf-8")).hexdigest()
-                              for p in (Path(folder), root)))
+                              for p in (Path(folder), selected, root)))
     with contextlib.ExitStack() as locks:
         for prefix in ("WorkIssues-", "TMHT-", "AdultEnterprise.Setup."):
             for key in keys:
                 locks.enter_context(mutex("Local\\" + prefix + (key if prefix.endswith(".") else key.upper())))
-        require(canonical(folder) == root, "The selected folder changed.")
+        require(canonical(folder) == selected and canonical(root) == root, "The selected folder changed.")
         yield root
 
 
@@ -104,21 +150,194 @@ def exists(path):
         return False
 
 
+def config_text(path, limit):
+    size = checked(path, False).st_size
+    require(size <= limit, "Configuration file too large.")
+    with path.open("rb") as stream:
+        data = stream.read(size + 1)
+    require(len(data) == size, "The configuration changed during the check.")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeError:
+        raise Problem("Expected a UTF-8 configuration file.") from None
+    require("\0" not in text, "Invalid configuration file.")
+    return text
+
+
+def plugin_folder(root):
+    settings = {}
+    section = None
+    seen = False
+    message = "Check the [vise] section of vise.ini for invalid or duplicate settings."
+    for raw in config_text(root / "vise.ini", 256 << 10).split("\n"):
+        line = re.split(r"[;#]", raw, maxsplit=1)[0].strip(" \r\t")
+        if not line:
+            continue
+        if line.startswith("["):
+            require(line.endswith("]"), message)
+            section = line[1:-1].strip(" \r\t").lower()
+            require(section in ("vise", "luau", "dev_bridge") or line == "[tracer]", message)
+            if section == "vise":
+                require(not seen, message)
+                seen = True
+        elif section == "vise":
+            name, sep, value = line.partition("=")
+            name = name.strip(" \r\t").lower()
+            require(sep and name and name not in settings, message)
+            settings[name] = value.strip(" \r\t")
+        else:
+            require(section is not None, message)
+    require(seen, message)
+    for name in ("enable_save_blob", "game_ui_phone", "game_ui_text"):
+        require(settings.get(name, "true").lower() in ("1", "true"), "Enable " + name + " in vise.ini.")
+    require(settings.get("game_tick", "frame").lower() == "frame", "Set game_tick to frame in vise.ini.")
+    require(settings.get("profiles_dir", "profiles").lower() == "profiles", "Use the default VISE profiles folder.")
+    parts = settings.get("plugins_dir", "plugins").replace("\\", "/").split("/")
+    for part in parts:
+        require(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_. -]*", part)
+                and not part.endswith((" ", ".")) and not os.path.isreserved(part)
+                and not re.fullmatch(r"(?:com|lpt)0(?:\..*)?", part, re.I),
+                "Set plugins_dir to a safe relative folder in vise.ini.")
+    require(parts[0].lower() not in RESERVED, "Use a separate VISE plugins folder.")
+    plugins = root.joinpath(*parts)
+    require(len(str(plugins)) < 150 and str(plugins).encode("mbcs").decode("mbcs") == str(plugins),
+            "Use a shorter LARP path supported by the Windows system code page.")
+    require(exists(plugins), "Install Adult Enterprise 0.5.1 into the VISE plugins folder first.")
+    checked(plugins)
+    require(plugins.resolve(strict=True) == plugins, "Use the full VISE plugins folder name.")
+    return plugins
+
+
+def check_locations(root, plugins):
+    outer = installation(root)
+    if exists(outer / "lmb.toml"):
+        text = config_text(outer / "lmb.toml", 256 << 10)
+        require(not re.search(r"^\s*clean_launch\s*=\s*true\b", text, re.I | re.M),
+                "Turn off clean launch to enable mods.")
+    require(not exists(root / "xinput1_4_orig.dll"), "Review the extra XInput proxy before continuing.")
+    locations = {root, plugins, root / "compat", root / "plugins", outer / "mods", root / "mods"}
+    if os.environ.get("LOCALAPPDATA"):
+        locations.add(Path(os.environ["LOCALAPPDATA"]) / "larp/mods")
+    if os.environ.get("LARP_MODS_DIR"):
+        locations.add(Path(os.environ["LARP_MODS_DIR"]))
+    for directory in locations:
+        require(directory.is_absolute() and len(directory.parts) > 1
+                and not directory.drive.startswith("\\\\") and ".." not in directory.parts,
+                "Use local LARP mod folders.")
+        if not exists(directory):
+            continue
+        checked(directory)
+        blocked = {"OStimGTA.asi", "OStimGTA.dll", "TMHT.asi"}
+        if directory != root:
+            blocked.add("ViceHook.dll")
+        if directory != plugins:
+            blocked.update((*AE, "AdultEnterprise", "AdultEnterprise.ini", "WorkIssues.asi"))
+        require(not any(exists(directory / name) for name in blocked),
+                "Conflicting modules found. Use one AE installation in the VISE plugins folder.")
+
+
+def identity(path, folder=True):
+    info = checked(path, folder)
+    require(info.st_ino, "Could not identify the installation.")
+    return [info.st_dev & 0xffffffff, info.st_ino]
+
+
+def directory_key(root, plugins):
+    return "".join(f"{serial:08x}{index & 0xffffffffffffffff:016x}"
+                   for serial, index in (identity(root), identity(plugins)))
+
+
+def paired(root):
+    found = False
+    for folder in {root, installation(root)}:
+        pair = folder / PAIR
+        if exists(pair):
+            regular(pair, True)
+            require(not exists(pair / "pending.json"), "Recover the pending pair with its original manager.")
+            if exists(pair / "pair.json"):
+                require(folder == root, "Check the location of the paired installation.")
+                found = True
+    return found
+
+
+def check_pair(root, plugins):
+    # Paired previews own both the catalog and the provider. Only permit reads,
+    # even if all files also match the standalone release.
+    pair = root / PAIR
+    parked = pair / "parked"
+    record = loads(config_text(pair / "pair.json", 1 << 20), True)
+    message = "Verify the paired installation with its original manager."
+    require(isinstance(record, dict) and record.get("schema") == 1 and record.get("archive") == PAIR_ARCHIVE
+            and record.get("runner") == identity(root) and record.get("plugins") == identity(plugins)
+            and record.get("parked") == identity(parked) and isinstance(record.get("entries"), dict), message)
+    for name in (*AE, "WorkIssues.asi", "AdultEnterprise", "WorkIssues"):
+        path = plugins / name
+        require(not exists(parked / name) and record["entries"].get(name) == identity(path, "." not in name),
+                message)
+    client = plugins / "WorkIssues.asi"
+    require(regular(client).st_size <= 16 << 20 and file_hash(client) == PAIR_CLIENT, message)
+    for name in ("WorkIssues.ini", "locales/en.ini", "locales/pt-BR.ini"):
+        checked(plugins / "WorkIssues" / name, False)
+    proof = record.get("catalog")
+    require(isinstance(proof, dict) and proof.get("schema") == 1 and proof.get("version") == "0.5.0", message)
+    result = proof.get("result")
+    require(isinstance(result, dict) and all(result.get(k, 0) > 0 for k in ("floor", "scenes", "clips"))
+            and result.get("gestures") == ["hug", "kiss"], message)
+    for file, key in (("animations/manifest.json", "manifest"), ("data/contact_tracks.bin", "contact_map")):
+        path = plugins / "AdultEnterprise" / file
+        require(checked(path, False).st_size <= 128 << 20 and file_hash(path) == proof.get(key), message)
+    for name in ("OStim2PStandingHugMF.json", "OStim2PStandingKissMF.json"):
+        path = plugins / "AdultEnterprise/data/scenes/OStim/OStim2P/MF/sensual" / name
+        require(checked(path, False).st_size > 0, message)
+
+
+def check_setup(root, plugins):
+    outer = installation(root)
+    for place in {root, outer}:
+        for name in ("WorkIssues.backup", "TMHT.backup"):
+            if exists(place / name):
+                regular(place / name, True)
+                require(not exists(place / name / "pending.json"), "Finish the pending mod update first.")
+    if outer != root:
+        for name, marker in (("AdultEnterprise.backup", "active.json"), ("AdultEnterprise.Library", "pending.json")):
+            if exists(outer / name):
+                regular(outer / name, True)
+                require(not exists(outer / name / marker), "Resolve the other installation in the LARP folder.")
+    preview = paired(root)
+    if preview:
+        check_pair(root, plugins)
+    history = root / "AdultEnterprise.backup"
+    if exists(history):
+        regular(history, True)
+        journal = history / "active.json"
+        if exists(journal):
+            state = loads(config_text(journal, 65536), True)
+            message = "Finish or restore the AE setup before changing the library."
+            require(not preview and isinstance(state, dict) and len(state) == 8 and state.get("schema") == 2
+                    and isinstance(state.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", state["id"])
+                    and state.get("version") == VERSION and state.get("directories") == directory_key(root, plugins)
+                    and state.get("phase") == "active" and isinstance(state.get("plugins"), str)
+                    and state["plugins"].casefold() == str(plugins.relative_to(root)).casefold()
+                    and isinstance(state.get("sha256"), dict)
+                    and all(state["sha256"].get(name) == digest for name, digest in AE.items()), message)
+            prior = state.get("prior")
+            require(isinstance(prior, dict) and set(prior) == {*AE, "AdultEnterprise", "AdultEnterprise.ini"}
+                    and all(v is None or isinstance(v, str) and re.fullmatch(r"[pmo][0-9a-f]{48}", v)
+                            for v in prior.values()), message)
+
+
 def check_game(root):
-    mods = root / "mods"
-    regular(mods, True)
-    require(regular(root / "vodka.exe").st_size, "Select the folder containing vodka.exe.")
-    for path in (root / "vise.ini", root / "profiles/1.0.2.1.json"):
-        require(exists(path), "Complete the VISE Runner Bundle installation first.")
-        checked(path, False)
+    check_runtime(root)
+    plugins = plugin_folder(root)
+    check_setup(root, plugins)
     for folder, hashes, message in (
-        (root, HOST, "Install the official VISE 0.9.8 Runner Bundle with its included ViceHook."),
-        (mods, AE, "Install the matching Adult Enterprise 0.5.0 release first.")):
+        (root, HOST, "Install the official VISE 0.9.10 Runner Bundle with its included ViceHook."),
+        (plugins, AE, "Install the matching Adult Enterprise 0.5.1 release first.")):
         for name, value in hashes.items():
             file = folder / name
-            require(exists(file) and file_hash(file) == value, message)
-    require(not exists(mods / "OStimGTA.asi"), "Two scene providers found. Keep only Adult Enterprise.")
-    base = mods / "AdultEnterprise"
+            require(exists(file) and checked(file, False).st_size <= 16 << 20 and file_hash(file) == value, message)
+    check_locations(root, plugins)
+    base = plugins / "AdultEnterprise"
     if exists(base):
         regular(base, True)
     return base

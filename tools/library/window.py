@@ -7,6 +7,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from game import VERSION
 from library import execute
 
 INK = "#12293b"
@@ -27,7 +28,7 @@ def describe_summary(data):
 class Window:
     def __init__(self, win, describe, notices):
         self.win, self.describe, self.notices = win, describe, notices
-        win.title(NAME + "   /   0.5.0")
+        win.title(NAME + "   /   " + VERSION)
         win.configure(bg=SOFT)
         win.protocol("WM_DELETE_WINDOW", self.close)
         self.activity = queue.SimpleQueue()
@@ -68,7 +69,7 @@ class Window:
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=1)
         main.rowconfigure(5, weight=1)
-        self.heading(main, "1    Choose your VODKA folder", 0)
+        self.heading(main, "1    Choose your LARP folder", 0)
         folder_row = ttk.Frame(main)
         folder_row.grid(row=1, column=0, sticky="ew", pady=(6, 12))
         folder_row.columnconfigure(0, weight=1)
@@ -139,11 +140,11 @@ class Window:
     def changed(self, *_):
         self.view = {}
         self.reset()
-        self.notice("Pick the folder containing vodka.exe and mods. Install AE 0.5.0 first. "
-                    "Keep the game and launcher closed while building your library.")
+        self.notice(f"Install AE {VERSION} first. Select the LARP installation or its bin folder. "
+                    "The manager reads the VISE plugins folder from vise.ini. Close the game and launcher.")
 
     def browse(self):
-        picked = filedialog.askdirectory(parent=self.win, mustexist=True, title="Choose your VODKA folder")
+        picked = filedialog.askdirectory(parent=self.win, mustexist=True, title="Choose your LARP folder")
         if picked:
             self.folder.set(picked)
             self.inspect()
@@ -178,14 +179,15 @@ class Window:
     def sync(self):
         active = bool(self.view)
         pending = self.view.get("status") == "interrupted"
-        editing = active and not pending
+        readable = active and not pending
+        editing = readable and self.view.get("status") != "paired"
         select = self.tree.selection()
         selected = self.rows[int(select[0])] if select and int(select[0]) < len(self.rows) else None
         valid = bool(self.base or self.view.get("packs"))
         change = self.base or self.add or self.remove
         enabled = dict(browse=True, scan=bool(self.folder.get().strip()), base=editing,
                        add=editing and valid, remove=editing and select and int(select[0]) > 0,
-                       reset=change, undo=self.view.get("restore"), verify=editing and self.view.get("status") != "empty",
+                       reset=change, undo=self.view.get("restore"), verify=readable and self.view.get("status") != "empty",
                        apply=editing and valid)
         self.entry.configure(state="disabled" if self.busy else "normal")
         self.kind.configure(state="disabled" if self.busy else "readonly")
@@ -305,6 +307,9 @@ class Window:
                             else "Library found. Choose Verify to check the installed files.")
                 elif status == "interrupted":
                     text = "An update stopped early. Choose Recover before making another change."
+                elif status == "paired":
+                    text = ("Paired installation. Verify is available. To change this library, "
+                            "restore the pair with its original manager first.")
                 elif status == "unmanaged":
                     text = "A library is already here. Verify it, or choose a base to make a new one with a backup."
                 else:
@@ -334,9 +339,11 @@ class Window:
         bar.pack(side="right", fill="y")
         text.configure(yscrollcommand=bar.set)
         text.pack(fill="both", expand=True)
-        text.insert("end", "Start with the 0.5.0 setup or manual ZIP. Get the full OStim Standalone "
+        text.insert("end", f"Start with the AE {VERSION} setup or manual ZIP and VISE 0.9.10. "
+                    "Select the LARP installation or its bin folder, even for a custom plugins_dir. "
+                    "Get the full OStim Standalone "
                     "source ZIP and check the animation permissions in the official guide.\n\n"
-                    "https://github.com/daredevbr/adult-enterprise-release/blob/v0.5.0/ANIMATIONS.md\n\n"
+                    f"https://github.com/daredevbr/adult-enterprise-release/blob/v{VERSION}/ANIMATIONS.md\n\n"
                     "Choose base sets the skeleton and required gestures. Add pack adds optional scenes. "
                     "Remove excludes one add-on on the next build. Rebuild reads the cached packs again. "
                     "Verify reads the installed library, ignoring pending edits. Restore previous returns to the "

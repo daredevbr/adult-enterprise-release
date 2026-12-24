@@ -13,12 +13,15 @@ for variable in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
 def cli():
     import argparse
     import json
+    from game import VERSION
     from library import execute
 
-    parser = argparse.ArgumentParser(description="Build or check your local AE 0.5.0 animation library.")
+    parser = argparse.ArgumentParser(description=f"Build or check your local AE {VERSION} animation library. "
+                                     "Select your LARP installation or its bin folder. "
+                                     "The manager reads plugins_dir from vise.ini.")
     ops = parser.add_mutually_exclusive_group(required=True)
     for name in ("inspect", "verify", "apply", "restore", "recover"):
-        ops.add_argument("--" + name, metavar="VODKA_FOLDER")
+        ops.add_argument("--" + name, metavar="LARP_FOLDER")
     ops.add_argument("--version", action="store_true")
     ops.add_argument("--license", action="store_true")
     parser.add_argument("--base", type=Path, help="OStim Standalone ZIP or unpacked folder")
@@ -33,7 +36,8 @@ def cli():
     if not args.apply and any(opts.values()):
         parser.error("Pack options require --apply.")
     if args.version:
-        print('{"tool":"AE Animation Manager","version":"0.5.0","platform":"windows-x64"}')
+        print(json.dumps(dict(tool="AE Animation Manager", version=VERSION, platform="windows-x64"),
+                         separators=(",", ":")))
         return 0
     if args.license:
         print(notices())
@@ -53,7 +57,7 @@ def cli():
 def describe(exc):
     from packs import Problem
     if isinstance(exc, FileNotFoundError):
-        return "Missing file or folder. Check the VODKA folder, packs and installation."
+        return "Missing file or folder. Check the LARP runtime, VISE plugins folder and animation packs."
     if isinstance(exc, PermissionError):
         return "Access denied. Close the game and check folder permissions."
     if isinstance(exc, Problem):
@@ -61,7 +65,7 @@ def describe(exc):
     if isinstance(exc, OSError):
         return "File operation failed (system error %s). Check free space, path length and open files." % (
             getattr(exc, "winerror", None) or exc.errno or 0)
-    return type(exc).__name__ + " • " + (str(exc)[:215] or "Unexpected pack data. Check your sources.")
+    return type(exc).__name__ + " • Check the installation, configuration and source packs."
 
 
 def notices():

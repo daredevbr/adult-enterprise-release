@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import threading
 
-from game import locked, verify_catalog, exists
+from game import VERSION, installation, locked, verify_catalog, exists
 from packs import Problem, clean_name, import_pack, require, checked
 from storage import Store, validate_packs, receipt, verify_unchanged, clear_scratch
 
@@ -37,7 +37,7 @@ def copy_credits(items, roots, stage):
             for f in (root / "_notices").iterdir():
                 shutil.copyfile(f, dest / f.name)
         (dest / "CONVERSION.txt").write_text(
-            "Converted locally by AE Animation Manager 0.5.0.\n"
+            f"Converted locally by AE Animation Manager {VERSION}.\n"
             "Motion retargeted from HKX to OANM v2. Compatible scenes normalized.\n"
             "Add-on artwork is excluded. Original icon choices are not reassigned.\n"
             "Keep the original pack, credits, notices and terms. No right to redistribute is granted here.\n"
@@ -97,8 +97,8 @@ def apply(store, *, base=None, add=(), remove=(), replace=False, rebuild=False,
         folder = Path(path)
         checked(folder, folder.is_dir())
         folder = folder.resolve(strict=True)
-        require(folder != store.root and not folder.is_relative_to(store.root)
-                and not store.root.is_relative_to(folder),
+        game = installation(store.root)
+        require(not folder.is_relative_to(game) and not game.is_relative_to(folder),
                 "Select a ZIP or extracted pack outside the game folder.")
         incoming = tx / "pack"
         check("Checking source files", 0, 0)

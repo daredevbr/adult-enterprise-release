@@ -18,7 +18,7 @@ namespace AdultEnterprise.Setup
         static readonly Color Inactive = Color.FromArgb(222, 229, 229);
         static readonly float Density = SystemDensity();
         const string Install = "Install";
-        const string FolderLabel = "VODKA folder";
+        const string FolderLabel = "LARP folder";
         const string Edition = "PLAYER EDITION";
 
         readonly TextBox path, hash;
@@ -28,6 +28,7 @@ namespace AdultEnterprise.Setup
         readonly Panel bar;
         readonly ProgressBar progress;
         string phase, reference, blocker, confirmation, destination;
+        bool migration, manual;
         bool working;
 
         [DllImport("kernel32.dll")]
@@ -102,7 +103,7 @@ namespace AdultEnterprise.Setup
                 .TextAlign = ContentAlignment.MiddleRight;
 
             Title(this, FolderLabel, 25, 106, 663, 26, 11, Ink, true);
-            Title(this, "Pick the folder with vodka.exe and mods. Close the game and launcher first.",
+            Title(this, "Select the LARP or LMB folder. Close the game and launcher first.",
                   26, 133, 672, 26, 10, Muted);
             var field = Place(this, new Panel { BackColor = Color.White, BorderStyle = BorderStyle.FixedSingle },
                               28, 168, 423, 39);
@@ -154,7 +155,7 @@ namespace AdultEnterprise.Setup
             choose.Click += async (s, e) =>
             {
                 using (var picker = new FolderBrowserDialog {
-                    Description = "Select the VODKA folder containing vodka.exe",
+                    Description = "Select the LARP or LMB folder or its bin folder",
                     ShowNewFolderButton = false })
                 {
                     if (picker.ShowDialog(this) != DialogResult.OK) return;
@@ -164,7 +165,7 @@ namespace AdultEnterprise.Setup
             };
             inspect.Click += async (s, e) => await Run("inspect");
             confirm.CheckedChanged += (s, e) => RefreshActions();
-            primary.Click += async (s, e) => await Run(phase == "active" ? "verify" : "adopt");
+            primary.Click += async (s, e) => await Run(phase == "active" || manual ? "verify" : "adopt");
             restore.Click += async (s, e) => await Run("rollback");
             FormClosing += (s, e) => e.Cancel = working;
             ResetView();
@@ -182,19 +183,20 @@ namespace AdultEnterprise.Setup
         void ResetView()
         {
             phase = reference = blocker = confirmation = destination = null;
+            manual = migration = false;
             hash.Text = "";
             hash.Visible = confirm.Visible = copy.Visible = false;
             confirm.Checked = copy.Checked = false;
             note.Text = "Check folder only reads files. Changes need your confirmation.";
-            Status("Before you start", "Remove dependent mods with their own installers before changing versions.\n"
-                 + "Use the original installer to remove an earlier AE.");
+            Status("Before you start", "Use VISE 0.9.10. Setup checks the configured plugins folder.\n"
+                 + "Older receipts need their original installer.");
             caption.Text = "Restore keeps your preferences and local animation packs.";
             RefreshActions();
         }
 
         void RefreshActions()
         {
-            bool active = phase == "active";
+            bool active = phase == "active" || manual;
             choose.Enabled = path.Enabled = !working;
             inspect.Enabled = !working && !String.IsNullOrWhiteSpace(path.Text);
             confirm.Enabled = copy.Enabled = !working;
@@ -220,7 +222,9 @@ namespace AdultEnterprise.Setup
             blocker = (string)info.Get("blocked");
             reference = (string)info.Get("originalSha256");
             destination = resolved ?? folder;
-            bool ready = phase == "ready", active = phase == "active";
+            migration = Equals(info.Get("migration"), true);
+            manual = Equals(info.Get("manual"), true);
+            bool ready = phase == "ready" && !manual, active = phase == "active" || manual;
             if (Equals(info.Get("action"), ready ? "adopt" : "rollback"))
                 confirmation = info.Get("confirmation") as string;
             bool content = Equals(info.Get("hasContent"), true);
@@ -242,6 +246,11 @@ namespace AdultEnterprise.Setup
                     hash.Text = reference;
                     hash.Visible = confirm.Visible = true;
                 }
+                else if (migration)
+                {
+                    Status("Existing files recognized", "Setup keeps matching files and moves misplaced AE files to the VISE plugin folder.");
+                    caption.Text = "Restore returns migrated files to their previous locations.";
+                }
                 else caption.Text = content ? "Your local library will stay in place." : "Next, add packs with AE Animation Manager.";
                 note.Text = restored ? "To go back to a previous version, use its own installer."
                                      : "Keep this installer for verification and restoration.";
@@ -258,6 +267,11 @@ namespace AdultEnterprise.Setup
                 caption.Text = content ? "Local library found." : "Next, run AE Animation Manager to add your animation packs.";
                 note.Text = blocker == null ? "Restore keeps your library and preferences."
                                              : "Verification is available. Remove dependent mods first if you want to restore.";
+                if (manual)
+                {
+                    Status("Manual installation detected", "The module and manifest already match. Choose Verify library to check your packs.");
+                    note.Text = "Verification leaves the existing installation untouched.";
+                }
                 var data = result?.Get("content") as Map;
                 if (data != null && Equals(data.Get("validation"), "catalog"))
                 {
@@ -284,24 +298,33 @@ namespace AdultEnterprise.Setup
             switch (code)
             {
                 case "managed_by_wi": case "consumer_installed":
-                    return "Remove Work Issues with its installer and check the folder again.";
+                    return "Use Work Issues setup to finish or remove the client before changing AE.";
                 case "managed_by_tmht": case "tmht_installed":
                     return "Remove the other AE client with its installer and check again.";
-                case "unknown_owner": return "Module or manifest without a receipt. Check for a manual install first.";
+                case "unknown_owner": return "The module or manifest differs. Use its own installer or back it up outside all load folders.";
                 case "different_build": return "This receipt is from a different build. Use the installer that created it.";
-                case "duplicate_provider": return "Another copy of a provider was found in mods. Check the names and hashes.";
+                case "duplicate_provider": return "Keep only one scene provider. Check mods, plugins and your configured plugin folder.";
 
-                case "runner_required": return "Select the VODKA folder containing vodka.exe and mods.";
+                case "runner_required": return "Select a folder with an x64 LARP runtime at its root or in bin. A launcher alone is insufficient.";
+                case "ambiguous_runner": return "Found two LARP runtime folders. Keep one runtime location per installation.";
+                case "paired_install": return "This pair has a separate installer. Restore the pair with that tool first.";
+                case "invalid_config": return "Check [vise] in vise.ini. Enable save, phone and text, frame ticks and the default profiles.";
+                case "invalid_plugins": return "Use a safe relative plugins_dir in [vise]. Keep it separate from mods and backups.";
+                case "clean_launch": return "Disable Clean Launch in the launcher before installing.";
+                case "duplicate_bridge": return "Another ViceHook or XInput proxy was found. Check the VISE installation.";
+                case "duplicate_layout": return "AE files exist in two locations. Back up both and leave one copy of each file.";
+                case "alternate_location": return "Back up AE files in other load folders. Keep one set next to the ASI.";
+                case "path_too_long": return "Use a short local folder name supported by your Windows language settings.";
                 case "library_pending": return "Recover the interrupted change in AE Animation Manager first.";
-                case "missing_dependency": return "Install the full official VISE 0.9.8 Runner Bundle for Windows x64.";
+                case "wrong_bundle": case "missing_dependency": return "Install the full VISE 0.9.10 x64 Runner Bundle with its 1.0.2.1 profile.";
                 case "wi_busy": return "Work Issues setup is using this folder. Wait, then click Check folder.";
                 case "tmht_busy": return "Another client is using this folder. Wait, then click Check folder.";
                 case "confirmation_required": case "confirmation_mismatch":
                     return "The folder or files changed. Check the folder again and review the action.";
 
-                case "unsafe_directory": return "Check the full path. It must contain the mods folder.";
+                case "unsafe_directory": return "Check the LARP folder and the existing plugin folder set in vise.ini.";
                 case "unsafe_path": return "Use a local folder without links or junctions.";
-                case "running_or_unknown_process": return "Close VODKA and the launcher. Setup could not confirm they are closed.";
+                case "running_or_unknown_process": return "Close LARP and the launcher. Setup could not confirm they are closed.";
                 case "content_conflict": return "The source library is missing or the destination is already in use.";
                 case "content_incomplete": return "Check data\\scenes and the clips in animations.";
                 case "busy": return "Another operation is in progress here. Please wait for it to finish.";
@@ -309,7 +332,8 @@ namespace AdultEnterprise.Setup
                 case "package_mismatch": return "The embedded files failed verification. Get a fresh copy from Releases.";
                 case "pending_transaction": case "recovery_required":
                     return "Check the folder again and click Restore before starting over.";
-                case "unexpected_file": case "invalid_transaction": case "damaged_backup":
+                case "invalid_transaction": return "Keep the backup. For a previous installation, use its original setup to restore.";
+                case "unexpected_file": case "damaged_backup":
                     return "A file differs from the receipt. Keep your files and check the backup.";
                 case "io_error": case "access_denied": return "Check free space, folder permissions and open files.";
                 default: return "Keep the game closed. Check the folder again before continuing.";
@@ -335,15 +359,17 @@ namespace AdultEnterprise.Setup
                     effect = reference == null ? "Setup will install the module and manifest."
                         : "The module below will be backed up in AdultEnterprise.backup and replaced by AE."
                           + "\n\nSHA-256\n" + reference;
+                    if (migration) effect += "\n\nMatching AE files stay in place. Misplaced files, preferences and packs move here from mods.";
                     effect += request.Copy ? "\n\nSetup will copy compatible packs and leave the originals in place."
-                                           : "\n\nYour local packs will stay as they are.";
+                                           : migration ? "" : "\n\nYour local packs will stay as they are.";
                 }
                 else
                 {
-                    effect = "Setup will remove the Adult Enterprise module and manifest.\n";
+                    effect = migration ? "Setup will restore AE files to their previous locations.\n" :
+                        "Setup will remove the Adult Enterprise module and manifest.\n";
                     effect += reference == null ? "There was no previous provider here."
                                                 : "Setup will restore the previous module.\n\nSHA-256\n" + reference;
-                    effect += "\n\nYour preferences and local packs will stay in place.";
+                    effect += migration ? "\n\nYour preferences and packs are preserved." : "\n\nYour preferences and local packs will stay in place.";
                 }
                 if (confirmChange(action + "\n\n" + destination + "\n\n" + effect) != DialogResult.Yes) return null;
             }
