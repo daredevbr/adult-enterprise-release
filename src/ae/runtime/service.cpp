@@ -1,5 +1,6 @@
 #include "service.hpp"
 #include "onlygram.hpp"
+#include "space.hpp"
 #include "wardrobe.hpp"
 
 
@@ -18,11 +19,16 @@ bool Closet::includes(U32 item) const { return std::find(items.begin(),items.end
 namespace {
 constexpr size_t capacity = 16;
 struct Client {
-    Id id{}, renewed{};
+    Id id{}, renewed{}, pausedMs{};
     AeStatus last{};
     Closet closet;
     Plan original;
     bool lost{};
+    void renew(Id now) { renewed=now; pausedMs=0; }
+    bool fresh(Id now) const {
+        return !lost && now>=renewed && now-renewed>=pausedMs &&
+               now-renewed-pausedMs<=AE_LEASE_MS;
+    }
 
 
 
@@ -30,21 +36,27 @@ struct Client {
 struct Current {
     Id owner{}, since{}, lastTick{};
     Plan plan;
-    bool began{}, active{}, next{}, finish{}, abandon{};
+    bool began{}, active{}, next{}, finish{}, abandon{}, trialRelease{};
     U32 cancelled{}, lastGameMs{};
     bool gameTime{};
+    GestureExit exit;
+    TrialExit trial;
+    bool pendingHold{};
+    struct { bool gap{},paused{},barrier{}; } extra;
 };
 struct State {
     Port* port{};
     Id serial{}, generation{};
     std::array<Client,capacity> clients{};
     Current live{};
+    Environment previous{};
     bool updating{};
     void reset(Id replacement) {
         if (live.owner && port) port->discard();
         og::reset(replacement);
         live = {};
         clients = {};
+        previous = {};
         generation = replacement;
     }
     Client* find(Id id) {
@@ -84,6 +96,10 @@ bool usable(const AePlace& p, U32 kind) {
         !measure(p.ahead) || p.side<=0 || p.behind<=0 || p.ahead<=0 ||
         !measure(p.guestStand) || !measure(p.playerStand))) return false;
     if (kind==AE_EXTRA && (!std::isfinite(p.floorZ) || !p.roomKey)) return false;
+    if (kind==AE_PAIR_DANCE && (!p.roomKey || !p.bounded || !std::isfinite(p.floorZ) ||
+        !Space::inside(p,p.anchor.at) || p.floorZ>p.anchor.at.z || p.anchor.at.z-p.floorZ>1.4f ||
+        p.low.x>=p.high.x || p.low.y>=p.high.y || p.low.z>=p.high.z ||
+        p.reach || p.cushionZ || p.side || p.behind || p.ahead || p.guestStand || p.playerStand)) return false;
     if (kind!=AE_EXTRA && p.surfaceCount) return false;
     for (U32 i=0;i<p.surfaceCount;++i) {
         auto& f=p.surfaces[i];
@@ -112,12 +128,15 @@ bool actors(const AeRequest& r, const AeActor* people, U32 count) {
     return true;
 }
 bool valid(const AeRequest& r) {
-    if (!r.requestId || r.kind<AE_HUG || r.kind>AE_SEATED || !present(r.player)) return false;
+    if (!r.requestId || r.kind<AE_HUG || r.kind>AE_PAIR_DANCE || !present(r.player)) return false;
+    const bool pairDance=r.kind==AE_PAIR_DANCE;
+    if (pairDance && (r.placeCount!=1 || r.occupantCount || r.occupants || r.steps ||
+                      r.reuseTicket || r.holdAfterMs)) return false;
     if (paired(r.kind) ? (!present(r.guest) || sameRef(r.player,r.guest)) :
                          (r.guest.a || r.guest.b || r.guest.model)) return false;
     if (r.placeCount>AE_MAX_PLACES || (r.placeCount && !r.places) ||
         gesture(r.kind)==bool(r.placeCount) || r.stepCount>AE_MAX_STEPS ||
-        (r.stepCount && !r.steps) || native(r.kind)!=bool(r.stepCount) ||
+        (r.stepCount && !r.steps) || (native(r.kind) && !pairDance)!=bool(r.stepCount) ||
         !actors(r,r.occupants,r.occupantCount)) return false;
     for (U32 i=0;i<r.placeCount;++i) {
         if (!usable(r.places[i],r.kind)) return false;
@@ -130,11 +149,28 @@ bool valid(const AeRequest& r) {
 U32 required(U32 kind) {
     if (gesture(kind)) return AE_CAP_GESTURES;
     if (kind==AE_EXTRA) return AE_CAP_INTERACTIVE | AE_CAP_RESERVATION;
+    if (kind==AE_PAIR_DANCE) return AE_PAIR_DANCE_REQUIRED;
     return AE_CAP_NATIVE | AE_CAP_RESERVATION;
 }
 Environment sample() {
     auto env = state.port->sample();
     if (env.conflict) env.generation = 0;
+    // The first fiber back can be either consumer or the provider. Exclude
+    // one dispatch gap per real renewal, preserving each link's prior age.
+    // A stalled clock alone, a probe or a different world cannot renew it.
+    const auto prior=std::exchange(state.previous,env);
+    if (env.generation && env.generation==state.generation && prior.generation==env.generation &&
+        prior.gameTime && env.gameTime && env.now>prior.now && env.now-prior.now>500) {
+        const auto elapsed=U32(env.gameMs-prior.gameMs);
+        auto& a=state.live;
+        const bool extra=a.owner && a.plan.req.kind==AE_EXTRA && !a.cancelled;
+        if (elapsed<=250 && (elapsed || prior.paused || env.paused || (extra && a.extra.paused))) {
+            for (auto& c:state.clients)
+                if (c.id && !c.pausedMs && c.fresh(prior.now))
+                    c.pausedMs=env.now-prior.now-elapsed;
+            if (extra) a.extra.gap=true;
+        }
+    }
     return env;
 }
 int availability(const Environment& env) {
@@ -144,17 +180,19 @@ int availability(const Environment& env) {
 }
 Client* link(Id handle, const Environment& env, bool renew=true) {
     auto* c=state.find(handle);
-    if (!c || c->lost || !env.generation || env.generation!=state.generation ||
-        env.now-c->renewed>AE_LEASE_MS) return nullptr;
-    if (renew) c->renewed=env.now;
+    if (!c || !env.generation || env.generation!=state.generation || !c->fresh(env.now)) return nullptr;
+    if (renew) c->renew(env.now);
     return c;
 }
 bool holds(Id h,Id ticket) {
     auto* c=state.find(h);
     return c && ticket && c->last.ticket==ticket && state.live.owner==h;
 }
-bool eligible(const AeRequest& req) {
+bool eligible(const AeRequest& req,U32 mission) {
     if (!state.port->valid(req.player,true)) return false;
+    // A named appointment is a separate admission path. It cannot turn an
+    // ambient guest into a story actor, or vice versa after a replacement.
+    if (mission) return state.port->missionPair(req.player,req.guest);
     return !paired(req.kind) || state.port->valid(req.guest,false) ||
            (gesture(req.kind) && state.port->storyPair(req.player,req.guest));
 }
@@ -184,7 +222,7 @@ int32_t open(Id generation,Id* out) {
         if (generation!=env.generation) return AE2_STALE;
         for (auto& c:state.clients) if (!c.id) {
             c.id=*out=++state.serial;
-            c.renewed=env.now;
+            c.renew(env.now);
             return AE2_OK;
         }
         return AE2_BUSY;
@@ -208,13 +246,21 @@ int32_t start(Id handle,const AeRequest* r,Id* out) {
     *out=0;
     return guard([&]() -> int {
         if (!onScript()) return AE2_STALE;
-        if (!r || (r->size!=sizeof(*r) && r->size!=sizeof(AeLocalizedRequest)) || !valid(*r))
+        if (!r || (r->size!=sizeof(*r) && r->size!=sizeof(AeLocalizedRequest) &&
+                   r->size!=sizeof(AeMissionRequest)) || !valid(*r))
             return AE2_INVALID;
-        U32 language=AE_LANG_AUTO;
-        if (r->size==sizeof(AeLocalizedRequest)) {
+        U32 language=AE_LANG_AUTO,mission=0;
+        if (r->size!=sizeof(*r)) {
             const auto& extended=*reinterpret_cast<const AeLocalizedRequest*>(r);
             if (extended.reserved || extended.language>AE_LANG_PT) return AE2_INVALID;
             language=extended.language;
+            if (r->size==sizeof(AeMissionRequest)) {
+                const auto& job=*reinterpret_cast<const AeMissionRequest*>(&extended);
+                mission=job.mission;
+                if (job.reserved || (mission!=AE_WI_TRIAL && mission!=AE_WI_REVIEW) ||
+                    !(r->kind==AE_EXTRA || (mission==AE_WI_TRIAL && r->kind==AE_SEATED)))
+                    return AE2_INVALID;
+            }
         }
         auto env=sample();
         auto* c=link(handle,env);
@@ -226,7 +272,8 @@ int32_t start(Id handle,const AeRequest* r,Id* out) {
         req.steps=nullptr;
         if (r->requestId==c->last.requestId) {
             const auto& orig=c->original;
-            if (language!=orig.language || std::memcmp(&req,&orig.req,sizeof(req)) || !equal(orig.places,r->places) ||
+            if (language!=orig.language || mission!=orig.mission ||
+                std::memcmp(&req,&orig.req,sizeof(req)) || !equal(orig.places,r->places) ||
                 !equal(orig.steps,r->steps) || !equal(orig.occupants,r->occupants)) return AE2_CONFLICT;
             *out=c->last.ticket;
             return AE2_OK;
@@ -235,19 +282,38 @@ int32_t start(Id handle,const AeRequest* r,Id* out) {
         if (state.updating || env.manual || og::blocksScene()) return AE2_BUSY;
         if (r->reuseTicket) {
             if (!holds(handle,r->reuseTicket) || c->last.stage!=AE_HELD || active.cancelled ||
+                active.plan.mission!=mission || (mission && r->kind!=AE_EXTRA) ||
                 !same(active.plan.req.player,r->player) || !same(active.plan.req.guest,r->guest) ||
                 !paired(r->kind)) return AE2_STALE;
         } else if (active.owner) return AE2_BUSY;
-        if (!eligible(*r)) return AE2_INVALID;
+        if (!eligible(*r,mission)) return AE2_INVALID;
         Plan next{req};
         next.language=language;
+        next.mission=mission;
         if (r->kind==AE_EXTRA) next.closet=c->closet;
         if (r->placeCount) next.places.assign(r->places,r->places+r->placeCount);
         if (r->stepCount) next.steps.assign(r->steps,r->steps+r->stepCount);
         if (r->occupantCount) next.occupants.assign(r->occupants,r->occupants+r->occupantCount);
+        // Idempotency compares the client request, never our resolved repertoire.
         Plan saved=next;
+        if (r->kind==AE_PAIR_DANCE) {
+            if (!env.gameTime || !env.focused) return AE2_UNAVAILABLE;
+            next.steps=state.port->pairSteps(r->player,r->guest);
+            if (next.steps.empty() || next.steps.size()>AE_MAX_STEPS) return AE2_UNAVAILABLE;
+            for (auto& step:next.steps)
+                if (!step.dictionary || !step.lead || !step.partner || step.lead==step.partner ||
+                    step.handCount) return AE2_UNAVAILABLE;
+        }
         c->original=std::move(saved);
         active={handle,env.now,env.now,std::move(next)};
+        if (r->kind==AE_EXTRA) {
+            active.lastGameMs=env.gameMs;
+            active.gameTime=env.gameTime;
+        }
+        if (r->kind==AE_PAIR_DANCE) {
+            active.lastGameMs=env.gameMs;
+            active.gameTime=true;
+        }
         *out=++state.serial;
         c->last={*out,env.generation,r->requestId,0,AE_PENDING};
 
@@ -264,7 +330,7 @@ int32_t poll(Id handle,Id ticket,AeStatus* out) {
         auto env=sample();
         auto* c=link(handle,env,false);
         if (!c || (ticket && c->last.ticket!=ticket)) return AE2_STALE;
-        c->renewed=env.now;
+        c->renew(env.now);
         if (ticket) *out=c->last;
         else out->generation=env.generation;
 
@@ -281,6 +347,12 @@ int32_t command(Id handle,Id ticket,U32 value) {
         auto& active=state.live;
         auto kind=active.plan.req.kind;
         if (value==AE_CANCEL || value==AE_ABANDON || (value==AE_RELEASE && c->last.stage==AE_HELD)) {
+            if (value==AE_RELEASE) {
+                if (!active.cancelled && active.plan.mission==AE_WI_TRIAL && kind==AE_SEATED) {
+                    active.trialRelease=true;
+                    active.trial.requested=true;
+                }
+            } else active.trialRelease=false; // Explicit cancellation revokes any pending handoff.
             active.cancelled=AE_CANCELLED;
             if (value==AE_ABANDON) active.abandon=true;
 
@@ -288,9 +360,10 @@ int32_t command(Id handle,Id ticket,U32 value) {
 
             return AE2_OK;
         }
-        if (c->last.stage!=AE_PLAYING || active.cancelled) return AE2_INVALID;
+        if (c->last.stage!=AE_PLAYING || active.cancelled || active.finish) return AE2_INVALID;
         if (value==AE_COMPLETE_GESTURE && gesture(kind)) active.finish=true;
-        else if (value==AE_NEXT && native(kind)) active.next=true;
+        else if (value==AE_NEXT && native(kind) &&
+                 (kind!=AE_PAIR_DANCE || active.plan.steps.size()>1)) active.next=true;
         else return AE2_UNSUPPORTED;
 
 
@@ -302,6 +375,7 @@ int32_t occupants(Id handle,Id ticket,const AeActor* list,U32 count) {
     return guard([&]() -> int {
         if (!onScript() || !link(handle,sample()) || !holds(handle,ticket)) return AE2_STALE;
         auto& plan=state.live.plan;
+        if (plan.req.kind==AE_PAIR_DANCE) return AE2_UNSUPPORTED;
         if (state.updating) return AE2_BUSY;
         if (!actors(plan.req,list,count)) return AE2_INVALID;
         if (count) plan.occupants.assign(list,list+count);
@@ -384,7 +458,9 @@ int32_t apply(Id handle,AeActor actor,const AeOutfit* cmd) {
         AePiece before[AE_MAX_PIECES]{};
         auto count=snapshot(*c,actor,before,AE_MAX_PIECES);
         if (count<0) return AE2_UNAVAILABLE;
-        if (U32(count)!=cmd->expectedCount || (count && std::memcmp(before,cmd->expected,count*sizeof(AePiece))))
+        // MetaPed can enumerate an unchanged snapshot in a different order.
+        // The pack, variant, category and multiplicity must still match.
+        if (!sameOutfit({before,size_t(count)},{cmd->expected,cmd->expectedCount}))
             return AE2_CONFLICT;
         for (U32 i=0;i<cmd->removeCount;++i) {
             auto item=cmd->remove[i];
@@ -421,34 +497,115 @@ void closing(AeStatus& s,U32 reason) {
     s.stage=AE_CLOSING;
     s.reason=reason;
 }
+// A missing read is never a positive result. The same two actors have to
+// pass full eligibility again before we touch them or publish HELD. This
+// covers the very first ticks on either side of RELEASE, not just movement.
+bool waitForTrialPair(Current& a,AeStatus& s,Id now) {
+    constexpr Id horizon=timeouts::returnPair;
+    const auto& r=a.plan.req;
+    if (a.plan.mission!=AE_WI_TRIAL || r.kind!=AE_SEATED || a.abandon ||
+        (s.signals&(AE_CONFIRMED|AE_END_PRESSED))!=(AE_CONFIRMED|AE_END_PRESSED) ||
+        s.activeMs<r.holdAfterMs || (s.stage!=AE_CLOSING && s.stage!=AE_HELD) ||
+        (a.cancelled && !(a.trialRelease && a.cancelled==AE_CANCELLED)) ||
+        (!a.cancelled && s.reason!=AE_VOLUNTARY) ||
+        !state.port->mayAwaitPair(r.player,r.guest)) return false;
+    a.trial.gaps|=!a.trial.held?1u:s.stage==AE_HELD?2u:4u;
+    ++a.trial.reads;
+    if (now-a.trial.started>=horizon) return false;
+    // Acknowledge the RELEASE without re-presenting the old offer.
+    if (s.stage==AE_HELD && a.trialRelease) closing(s,AE_CANCELLED);
+    return true;
+}
 void drain(Client& c) {
     auto& a=state.live;
     auto& s=c.last;
+    const auto prior=s.reason;
     bool hold=s.reason==AE_VOLUNTARY && a.plan.req.kind==AE_SEATED &&
               a.plan.req.holdAfterMs && s.activeMs>=a.plan.req.holdAfterMs && !a.cancelled;
-    bool ok=true;
-    if (a.began || a.plan.req.reuseTicket) {
-        try { ok=state.port->restore(a.plan,hold,!a.abandon); }
-        catch (...) { ok=false; }
+    auto result=Restoration::Complete;
+    if ((a.began || a.plan.req.reuseTicket) && !(hold && a.pendingHold)) {
+        try { result=state.port->restore(a.plan,hold,!a.abandon); }
+        catch (...) { result=Restoration::Failed; }
     }
     // A restoration may yield on the game fiber. Never turn a late cancellation into success.
     auto env=sample();
     if (env.generation!=state.generation) { state.reset(env.generation); return; }
-    if (!ok) { state.port->discard(); s.reason=AE_RESTORE_FAILED; }
-    else if (c.lost || env.now-c.renewed>AE_LEASE_MS) s.reason=AE_CLIENT_GONE;
-    else if (a.cancelled) s.reason=a.cancelled;
-    else if (!eligible(a.plan.req)) s.reason=AE_ACTOR_LOST;
-    if (hold && s.reason==AE_VOLUNTARY) { s.stage=AE_HELD; return; }
-    if (hold && ok) {
-        if (!state.port->restore(a.plan,false,!a.abandon)) s.reason=AE_RESTORE_FAILED;
+    if (hold && result==Restoration::WaitingForSeat) {
+        // Stopping the tracks and reading both roots are separate operations.
+        // Do not release the reservation or notify the client of a hold until
+        // both original actors have actually been found at the booth.
+        if (c.fresh(env.now) && !env.manual && !env.conflict &&
+            (env.capabilities&required(AE_SEATED))==required(AE_SEATED) &&
+            waitForTrialPair(a,s,env.now)) return;
+        try { state.port->restore(a.plan,false,!a.abandon); }
+        catch (...) { state.port->discard(); }
+        result=Restoration::Failed;
     }
+    if (result==Restoration::GuestUnverified && a.trialRelease && !a.abandon &&
+        a.cancelled==AE_CANCELLED && !hold && c.fresh(env.now) &&
+        !env.manual && !env.conflict && (env.capabilities&required(AE_SEATED))==required(AE_SEATED) &&
+        (s.signals&(AE_CONFIRMED|AE_END_PRESSED))==(AE_CONFIRMED|AE_END_PRESSED) &&
+        eligible(a.plan.req,a.plan.mission)) {
+        s.reason=AE_RETURN_UNVERIFIED;
+    } else if (result!=Restoration::Complete) {
+        // A lost dance partner cannot be inspected again at release. Preserve
+        // that earlier interruption without ever reporting a successful return.
+        const bool lostPair=a.plan.req.kind==AE_PAIR_DANCE && a.cancelled==AE_ACTOR_LOST;
+        state.port->discard();
+        s.reason=lostPair ? AE_ACTOR_LOST : AE_RESTORE_FAILED;
+    }
+    else if (!c.fresh(env.now)) s.reason=AE_CLIENT_GONE;
+    else if (a.cancelled) s.reason=a.cancelled;
+    else if (!eligible(a.plan.req,a.plan.mission)) {
+        if (hold && waitForTrialPair(a,s,env.now)) {
+            a.pendingHold=true; // Do not stop the clips or stand the pair up twice.
+            return;
+        }
+        s.reason=AE_ACTOR_LOST;
+    }
+    if (hold && s.reason==AE_VOLUNTARY) {
+        a.trial.held=true;
+        s.stage=AE_HELD;
+        return;
+    }
+    if (hold && result==Restoration::Complete) {
+        if (state.port->restore(a.plan,false,!a.abandon)!=Restoration::Complete)
+            s.reason=AE_RESTORE_FAILED;
+    }
+    if (a.plan.mission==AE_WI_TRIAL && a.plan.req.kind==AE_SEATED)
+        state.port->reportExit(a.trial,env.now,prior,s.reason,result);
     s.stage=(s.reason==AE_GESTURE_DONE || s.reason==AE_VOLUNTARY) ? AE_FINISHED : AE_INTERRUPTED;
     a={};
+}
+// An unavailable actor is never used while waiting. An explicit cancellation,
+// positive replacement or generation change still wins, even in the menu.
+bool suspendExtra(Current& a,AeStatus& s,const Environment& env) {
+    if (a.plan.req.kind!=AE_EXTRA || a.cancelled || s.stage==AE_CLOSING) return false;
+    auto& e=a.extra;
+    const bool paused=env.paused || (env.gameTime && a.gameTime && env.now>a.lastTick &&
+                                     env.gameMs==a.lastGameMs);
+    e.barrier=paused || e.paused || e.gap;
+    e.paused=paused;
+    e.gap=false;
+    if (!e.barrier) return false;
+    const auto& r=a.plan.req;
+    if (!eligible(r,a.plan.mission) && !state.port->mayAwaitPair(r.player,r.guest)) {
+        a.cancelled=AE_ACTOR_LOST;
+        return false;
+    }
+    if (!(s.signals&AE_CONFIRMED) && env.now>=a.lastTick) a.since+=env.now-a.lastTick;
+    a.lastTick=env.now;
+    a.lastGameMs=env.gameMs;
+    a.gameTime=env.gameTime;
+    a.active=false;
+    s.signals&=~U32(AE_FOCUSED);
+    if (a.began) state.port->suspendExtra(!paused);
+    return true;
 }
 void advance() {
     auto env=sample();
     if (env.generation!=state.generation) state.reset(env.generation);
-    for (auto& c:state.clients) if (c.id && (c.lost || env.now-c.renewed>AE_LEASE_MS)) {
+    for (auto& c:state.clients) if (c.id && !c.fresh(env.now)) {
         og::forget(c.id);
         if (c.id!=state.live.owner) c={};
         else c.lost=true;
@@ -459,17 +616,49 @@ void advance() {
     auto& s=owner->last;
     auto& req=a.plan.req;
     if (owner->lost) a.cancelled=AE_CLIENT_GONE;
-    else if (env.manual || (env.capabilities & required(req.kind))!=required(req.kind))
+    else if (env.manual || (req.kind==AE_PAIR_DANCE && !env.gameTime) ||
+             (env.capabilities & required(req.kind))!=required(req.kind))
         a.cancelled=AE_WORLD_BLOCKED;
-    else if (!eligible(req)) a.cancelled=AE_ACTOR_LOST;
+    else if (suspendExtra(a,s,env)) return;
+    else if (!eligible(req,a.plan.mission)) {
+        if (waitForTrialPair(a,s,env.now)) return;
+        a.cancelled=AE_ACTOR_LOST;
+    }
     if (s.stage==AE_CLOSING) {
+        if (s.reason==AE_GESTURE_DONE && !a.cancelled && !a.exit.complete) {
+            const auto result=a.exit.advance(env,[&](ExitStep step) {
+                return state.port->fade(a.plan,s,step,env.focused);
+            });
+            const auto after=sample();
+            if (after.generation!=state.generation) { state.reset(after.generation); return; }
+            if (!owner->fresh(after.now)) a.cancelled=AE_CLIENT_GONE;
+            else if (after.manual || (after.capabilities&required(req.kind))!=required(req.kind))
+                a.cancelled=AE_WORLD_BLOCKED;
+            else if (!eligible(req,a.plan.mission)) a.cancelled=AE_ACTOR_LOST;
+            else if (result==ExitAck::Cancel) a.cancelled=AE_CANCELLED;
+            else if (!a.cancelled && result==ExitAck::Lost) a.cancelled=AE_CLIP_MISSING;
+            if (!a.cancelled && result==ExitAck::Waiting) return;
+        }
         if (a.cancelled) s.reason=a.cancelled;
         if (a.began && !a.cancelled && !state.port->released(env)) return;
+        // Keep the ticket and its last confirmed time while the two actors
+        // leave the booth. The consumer still polls and renews this lease.
+        if (a.trialRelease && !a.abandon && a.cancelled==AE_CANCELLED &&
+            state.port->awaitingReturn(a.plan,s,env.now)) return;
         drain(*owner);
         return;
     }
     if (a.cancelled) return closing(s,a.cancelled);
-    if (!(s.signals&AE_CONFIRMED) && env.now-a.since>10000) return closing(s,AE_TIMEOUT);
+    // A local pause need not revoke desktop focus. Both phases then stop.
+    // Keep checking ownership and space, but suspend input and clip-loss time
+    // until the game clock actually advances. Each client still has to poll.
+    if (req.kind==AE_PAIR_DANCE && a.gameTime && env.gameMs==a.lastGameMs) {
+        env.focused=false;
+        // The start deadline counts only unpaused wall time. Do not reset it
+        // on resume or renew the owner's independent lease.
+        if (!(s.signals&AE_CONFIRMED) && env.now>=a.lastTick) a.since+=env.now-a.lastTick;
+    }
+    if (!(s.signals&AE_CONFIRMED) && env.now-a.since>timeouts::launch) return closing(s,AE_TIMEOUT);
     const bool first=!a.began;
     a.began=true;
     if (first) s.stage=AE_STARTING;
@@ -477,6 +666,13 @@ void advance() {
     auto after=sample();
     if (after.generation!=env.generation) { state.reset(after.generation); return; }
     if (a.cancelled || owner->lost) return closing(s,owner->lost ? AE_CLIENT_GONE : a.cancelled);
+    if (req.kind==AE_PAIR_DANCE || a.plan.mission) {
+        if (after.manual || (req.kind==AE_PAIR_DANCE && !after.gameTime) ||
+            (after.capabilities&required(req.kind))!=required(req.kind))
+            return closing(s,AE_WORLD_BLOCKED);
+        if (!eligible(req,a.plan.mission)) return closing(s,AE_ACTOR_LOST);
+        env.focused=env.focused && after.focused;
+    }
     if (p.reason) return closing(s,p.reason);
     if (s.stage==AE_HELD) return;
     s.placeId=p.place;
@@ -498,8 +694,11 @@ void advance() {
         s.stage=AE_STARTING;
         return;
     }
-    if (a.active && env.focused && continuous) s.activeMs+=elapsed;
-    a.active=env.focused;
+    // Keep ownership, cancellation and focus live while previewing a pose.
+    // Neither edge of a pause can prove a full interval of active playback.
+    const bool running=env.focused && !(req.kind==AE_EXTRA && p.photoPaused);
+    if (a.active && running && continuous) s.activeMs+=elapsed;
+    a.active=running;
     s.signals|=AE_CONFIRMED;
     if (p.climax) s.signals|=AE_CLIMAX;
     s.stage=AE_PLAYING;
@@ -507,9 +706,13 @@ void advance() {
         if (!p.voluntary || !env.focused || gesture(req.kind)) return closing(s,AE_AUTO_END);
         if (req.kind==AE_SEATED && s.activeMs<req.holdAfterMs) return closing(s,AE_CANCELLED);
         s.signals|=AE_END_PRESSED;
+        if (a.plan.mission==AE_WI_TRIAL && req.kind==AE_SEATED) a.trial.started=after.now;
         return closing(s,AE_VOLUNTARY);
     }
-    if (a.finish && gesture(req.kind)) closing(s,AE_GESTURE_DONE);
+    if (a.finish && gesture(req.kind)) {
+        a.exit.begin(after);
+        closing(s,AE_GESTURE_DONE);
+    }
 }
 const AeRuntime api{AE_RUNTIME_MAJOR,sizeof(AeRuntime),AE_RUNTIME_VERSION,0,probe,open,close,
                     start,poll,command,occupants,wardrobe,read,prepare,apply,dance};
@@ -539,7 +742,7 @@ int clientFrame(Id handle,Environment& env,bool& busy) noexcept {
 }
 bool allowReturn() noexcept { return onScript() && state.live.owner && !state.live.abandon; }
 bool advancing() noexcept {
-    if (!owns() || state.live.cancelled) return false;
+    if (!owns() || state.live.cancelled || state.live.extra.barrier) return false;
     auto* c=state.find(state.live.owner);
     return c && !c->lost && c->last.stage!=AE_CLOSING;
 }

@@ -5,11 +5,12 @@
 
 // Ownership changes only on the main script. Keyboard code reads the mode, never a ped or a plan.
 static std::atomic<uint32_t> g_externalMode{};
+static std::atomic<bool> g_extraPaused{};
 struct Commission {
     using U32=uint32_t;
     using Id=uint64_t;
     AeRequest r{};
-    Id ticket{},missingSince{};
+    Id ticket{},missingSince{},exitSample{};
     ActivityControls input;
 
 
@@ -86,14 +87,7 @@ struct Commission {
     }
     const SceneNode* pick(const std::string& type) const {
         const auto roles=slots();
-        auto accept=[&](const SceneNode* n) {
-            return ae::game::compatible(n,roles,type) && !n->isTransition && !n->noRandomSelection &&
-                   ae::game::tracks(g_graph,*n,n->defaultSpeed,&g_animCache);
-        };
-        const auto* best=pickBestStartNode({ped(r.guest),ped(r.player)},type);
-        if (accept(best)) return best;
-        for (auto* node:g_graph.getNodesFor(2,type)) if (accept(node)) return node;
-        return nullptr;
+        return pickWaitingNode({{!roles[0],!roles[1]},type,{}});
     }
     static FurnitureSpot measured(const char* type,AePose pose,AePoint floor) {
         FurnitureSpot f{};
@@ -106,7 +100,8 @@ struct Commission {
         return f;
     }
     const SceneNode* prepareRoom() {
-        auto* node=pick("none");
+        const auto roles=slots();
+        const auto* node=ae::game::chooseOpening(g_graph,{{!roles[0],!roles[1]},"none",{}},g_previousIntro);
         if (!node) return nullptr;
         const auto& room=reservation.place();
         auto floor=ae::runtime::Space::floor(room);
@@ -141,6 +136,8 @@ struct Commission {
         auto previous=support;
         support=spot.type;
         if (!g_thread.changeSupport(spot,dest)) { support=previous; return; }
+        g_lists.end();
+        g_thread.playlistControl(false);
         selected=next;
         playable=false;
         g_viewDirty=true;
@@ -181,6 +178,16 @@ struct Commission {
         g_ui.setOwner(ticket);
         if (ae::runtime::paired(r.kind)) male={nat::isPedMale(ped(r.guest)),nat::isPedMale(ped(r.player))};
     }
+    static void resetKeys() {
+        g_menuKeyDownTick.store(0);
+        g_menuKeyHoldFired.store(false);
+        g_sigOpenStartMenu.store(false);
+        g_sigToggleAlignMenu.store(false);
+        g_sigToggleSearchMenu.store(false);
+        g_sigToggleFreeCamOrbit.store(false);
+        g_sigFreeCamFovStep.store(0);
+        g_navRepeatKey.store(0);
+    }
     void clear() {
         ActivityControls::forgetKey();
         if (scene) g_alignDB.endSession();
@@ -191,17 +198,11 @@ struct Commission {
 
 
 
-        g_menuKeyDownTick.store(0);
-        g_menuKeyHoldFired.store(false);
-        g_sigOpenStartMenu.store(false);
-        g_sigToggleAlignMenu.store(false);
-        g_sigToggleSearchMenu.store(false);
-        g_sigToggleFreeCamOrbit.store(false);
-        g_sigFreeCamFovStep.store(0);
-        g_navRepeatKey.store(0);
+        resetKeys();
         if (savedHud) g_hudVisible.store(wasHud);
         g_ui.setOwner(0);
         g_externalMode.store(0,std::memory_order_release);
+        g_extraPaused.store(false,std::memory_order_release);
         *this={};
     }
 };
@@ -225,7 +226,7 @@ static bool confirmOutfits() {
             if (!saved.matches(c.closet)) ready=false;
         }
         if (ready) return true;
-        if (GetTickCount64()-start>=1600) return false;
+        if (GetTickCount64()-start>=ae::runtime::timeouts::wardrobe) return false;
         WAIT(50); // recheck the generation and both actors before the next read
     }
 }

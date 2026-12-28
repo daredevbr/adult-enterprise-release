@@ -24,7 +24,7 @@ struct Page {
     std::string name,preview,title,subtitle,body,hint;
     std::vector<Row> rows;
     std::vector<Bubble> bubbles;
-    U32 selected{},lang{},flags{};
+    U32 selected{},lang{},flags{},progress{};
     Id revision{};
     bool operator==(const Page&) const=default;
 };
@@ -37,6 +37,7 @@ struct Entry {
     U32 iconRevision{};
     std::vector<uint8_t> pixels;
     bool visible() const { return handle && !(page.flags&AE_OG_SUSPEND); }
+    bool inInbox() const { return visible() && !(page.flags&AE_OG_NO_THREAD); }
     bool enabled() const { return visible() && (page.flags&AE_OG_UNLOCKED) && !shortcut.empty(); }
 };
 struct Frame {
@@ -45,7 +46,7 @@ struct Frame {
 };
 struct Router {
     std::array<Entry,capacity> slots{};
-    Id generation{}, serial{},visit{};
+    Id generation{}, serial{},visit{},exitSince{};
     U32 owner{},origin{},cursor{},exit{},neutral{};
     bool shown{},phone{},held{},legacy{},offline{},focus{};
     bool captured() const { return shown && !legacy && !offline; }
@@ -57,8 +58,8 @@ struct Router {
     void open(U32 channel,U32 source) noexcept;
     void inbox() noexcept;
     void step(const Frame& f);
-    void back(U32 mode) noexcept;
-    void navigate(U32 key);
+    void back(U32 mode,Id now) noexcept;
+    void navigate(U32 key,Id now);
     int present(Id handle,const AeOgView& view,AeOgEvent& event);
     int leave(Id handle,Id token,Id revision,U32 mode);
 };

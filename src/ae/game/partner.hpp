@@ -10,6 +10,8 @@ struct StoryActor {
 };
 inline constexpr StoryActor man{0x072B3FF4u,true};
 inline constexpr StoryActor woman{0xD058819Fu,false};
+// VISE 1.1.0, ped_catalog_data.hpp. The driver is a different model.
+inline constexpr uint64_t clubOwnerModel=0x1AC332332A7E7C3FULL;
 
 inline bool distinctPair(AeActor active,AeActor partner) noexcept {
     return runtime::present(active) && runtime::present(partner) &&

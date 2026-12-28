@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -11,10 +12,8 @@ namespace AdultEnterprise.Setup
     internal sealed partial class Transaction
     {
         const string Preferences = "AdultEnterprise.ini";
-        const string PublicClient = "6f0f7aabb7ac7f2c765104a281ffd4593f88e33584456950383ee2abf0382a8d";
         static readonly string[] Components = { Provider, Manifest, Preferences, Package.Library };
         Map prior;
-        bool installing;
 
         string Relative { get { return plugins.Substring(Extended(root).Length + 1); } }
 
@@ -35,7 +34,7 @@ namespace AdultEnterprise.Setup
                 Extended(root), Path.Combine(Extended(root), "plugins"), Path.Combine(Extended(root), "compat")
             };
             string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-            foreach (string path in new[] {
+            if (!Player.IsVodka(root)) foreach (string path in new[] {
                 String.IsNullOrEmpty(local) ? null : Path.Combine(local, "larp", "mods"),
                 Environment.GetEnvironmentVariable("LARP_MODS_DIR") })
             {
@@ -60,9 +59,6 @@ namespace AdultEnterprise.Setup
 
         string Dependents()
         {
-            bool adding = installing || phase == "ready";
-            bool managed = false;
-            int clients = 0;
             foreach (string dir in new HashSet<string>(Names) { root, Player.Outer(root) })
             {
                 string folder = Extended(dir);
@@ -74,19 +70,15 @@ namespace AdultEnterprise.Setup
                 if (Pending(Path.Combine(folder, "TMHT.backup"), "pending.json")) return "managed_by_tmht";
                 string wi = Path.Combine(folder, "WorkIssues.backup");
                 if (Pending(wi, "pending.json")) return "managed_by_wi";
-                if (Pending(wi, "active.json")) managed = true;
+                if (Pending(wi, "active.json")) return "managed_by_wi";
             }
-            if (managed && !adding) return "managed_by_wi";
             foreach (string folder in LoadFolders())
             {
                 if (Pending(Path.Combine(folder, "TMHT"), "install.json")) return "managed_by_tmht";
                 if (Exists(Path.Combine(folder, "TMHT.asi"))) return "tmht_installed";
-                string client = Path.Combine(folder, "WorkIssues.asi");
-                if (!Exists(client)) continue;
-                if (!adding || ++clients > 1 || Hash(Read(client, owned: true)) != PublicClient)
-                    return "consumer_installed";
+                if (Exists(Path.Combine(folder, "WorkIssues.asi"))) return "consumer_installed";
             }
-            return managed && clients != 1 ? "managed_by_wi" : null;
+            return null;
         }
 
         void CheckAlternatives()

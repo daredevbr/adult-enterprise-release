@@ -31,10 +31,12 @@
 
 #include "appearance_config.h"
 #include "ae/adapters/preference_file.hpp"
+#include "ae/game/scene_bindings.hpp"
 
 namespace ostim {
 
 struct OStimConfig {
+    ae::game::bindings::Settings bindings{};
     // ---- Keybindings (65% keyboard defaults) ----
     DWORD keyMenuStart  = VK_OEM_1;       // ';' (Russian 'Ж') — tap menu/start, hold 1.0s solo
     DWORD keyEndScene   = VK_END;         // End
@@ -100,6 +102,15 @@ struct OStimConfig {
     bool  enableAudio       = true;
     float audioVolume       = 0.75f;  // 0.0 .. 1.0
     float moanVolume        = 1.0f;   // 0.0 .. 1.0
+    float femaleVoiceVolume=1.f, maleVoiceVolume=1.f;
+    std::string voicePackFemale="default", voicePackMale="default";
+    bool enableAudioLipSync=true;
+    float lipSyncStrength=1.f;
+    static std::string voiceName(const std::string& name) {
+        return !name.empty() && name.size()<=48 &&
+               name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")==std::string::npos
+             ? name : "default";
+    }
     float sfxVolume         = 1.0f;   // 0.0 .. 1.0
     float moanIntervalScale = 1.0f;   // 0.3 .. 3.0
     bool  enableStrokeFoley = true;
@@ -176,6 +187,12 @@ struct OStimConfig {
         enableAudio                 = def.enableAudio;
         audioVolume                 = def.audioVolume;
         moanVolume                  = def.moanVolume;
+        femaleVoiceVolume=def.femaleVoiceVolume;
+        maleVoiceVolume=def.maleVoiceVolume;
+        voicePackFemale=def.voicePackFemale;
+        voicePackMale=def.voicePackMale;
+        enableAudioLipSync=def.enableAudioLipSync;
+        lipSyncStrength=def.lipSyncStrength;
         sfxVolume                   = def.sfxVolume;
         moanIntervalScale           = def.moanIntervalScale;
         enableStrokeFoley           = def.enableStrokeFoley;
@@ -404,6 +421,8 @@ struct OStimConfig {
             return true;
         }
 
+        // Resolve duplicates from this file alone on every load.
+        bindings.reset();
         std::string section;
         std::string line;
         while (std::getline(f, line)) {
@@ -445,6 +464,9 @@ struct OStimConfig {
                 else if (key == "KEYAUTOMODE")   keyAutoMode   = parseVk(val, keyAutoMode);
                 else if (key == "KEYPULLOUT")    keyPullout    = parseVk(val, keyPullout);
                 else if (key == "KEYTOGGLEHUD")  keyToggleHud  = parseVk(val, keyToggleHud);
+            } else if (section == "GAMEPAD") {
+                for (int i=0;i<ae::game::bindings::Reset;++i)
+                    if (key==bindings.key(i)) { bindings.setToken(i,val); break; }
             } else if (section == "GAMEPLAY") {
                 if      (key == "LANGUAGE") {
                     std::string lv = trim(val);
@@ -509,11 +531,17 @@ struct OStimConfig {
                 if      (key == "ENABLEAUDIO")       enableAudio       = parseBool(val, enableAudio);
                 else if (key == "AUDIOVOLUME")       audioVolume       = parseFloat(val, audioVolume, 0.0f, 1.0f);
                 else if (key == "MOANVOLUME")        moanVolume        = parseFloat(val, moanVolume, 0.0f, 1.0f);
+                else if (key=="FEMALEVOICEVOLUME") femaleVoiceVolume=parseFloat(val,femaleVoiceVolume,0.f,1.f);
+                else if (key=="MALEVOICEVOLUME") maleVoiceVolume=parseFloat(val,maleVoiceVolume,0.f,1.f);
+                else if (key=="VOICEPACKFEMALE") voicePackFemale=voiceName(val);
+                else if (key=="VOICEPACKMALE") voicePackMale=voiceName(val);
                 else if (key == "SFXVOLUME")         sfxVolume         = parseFloat(val, sfxVolume, 0.0f, 1.0f);
                 else if (key == "MOANINTERVALSCALE") moanIntervalScale = parseFloat(val, moanIntervalScale, 0.3f, 3.0f);
                 else if (key == "ENABLESTROKEFOLEY") enableStrokeFoley = parseBool(val, enableStrokeFoley);
             } else if (section == "FACIAL") {
-                if      (key == "ENABLEFACIAL")    enableFacial    = parseBool(val, enableFacial);
+                if (key=="ENABLEAUDIOLIPSYNC") enableAudioLipSync=parseBool(val,enableAudioLipSync);
+                else if (key=="LIPSYNCSTRENGTH") lipSyncStrength=parseFloat(val,lipSyncStrength,.2f,2.f);
+                else if (key == "ENABLEFACIAL")    enableFacial    = parseBool(val, enableFacial);
                 else if (key == "USENATIVEMOOD")   useNativeMood   = parseBool(val, useNativeMood);
                 else if (key == "FACIALINTENSITY") facialIntensity = parseFloat(val, facialIntensity, 0.2f, 1.5f);
                 else if (key == "USEJSONEXPRESSIONS") useJsonExpressions = parseBool(val, useJsonExpressions);
@@ -569,6 +597,10 @@ private:
         f << "keyPullout="    << vkToIniToken(keyPullout)    << " ; P - pullout / climax action (in-scene)\n";
         f << "keyToggleHud="  << vkToIniToken(keyToggleHud)  << " ; '-' - toggle HUD overlay\n\n";
 
+        f << "[Gamepad]\n";
+        for (int i=0;i<ae::game::bindings::Reset;++i)
+            f << bindings.key(i) << "=" << bindings.token(i) << "\n";
+        f << "\n";
         f << "[Gameplay]\n";
         f << "language="              << (language[0] ? language : "auto") << "\n";
         f << "resetPositionOnEnd="    << bstr(resetPositionOnEnd) << "\n";
@@ -648,6 +680,12 @@ private:
         f << "audioVolume=" << fbuf << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(moanVolume, 0.0f, 1.0f));
         f << "moanVolume=" << fbuf << "\n";
+        std::snprintf(fbuf,sizeof(fbuf),"%.2f",std::clamp(femaleVoiceVolume,0.f,1.f));
+        f << "femaleVoiceVolume=" << fbuf << "\n";
+        std::snprintf(fbuf,sizeof(fbuf),"%.2f",std::clamp(maleVoiceVolume,0.f,1.f));
+        f << "maleVoiceVolume=" << fbuf << "\n";
+        f << "voicePackFemale=" << voiceName(voicePackFemale) << "\n";
+        f << "voicePackMale=" << voiceName(voicePackMale) << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(sfxVolume, 0.0f, 1.0f));
         f << "sfxVolume=" << fbuf << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(moanIntervalScale, 0.3f, 3.0f));
@@ -655,6 +693,9 @@ private:
         f << "enableStrokeFoley=" << bstr(enableStrokeFoley) << "\n\n";
 
         f << "[Facial]\n";
+        f << "enableAudioLipSync=" << bstr(enableAudioLipSync) << "\n";
+        std::snprintf(fbuf,sizeof(fbuf),"%.2f",std::clamp(lipSyncStrength,.2f,2.f));
+        f << "lipSyncStrength=" << fbuf << "\n";
         f << "enableFacial="  << bstr(enableFacial)  << "\n";
         f << "useNativeMood=" << bstr(useNativeMood) << "\n";
         std::snprintf(fbuf, sizeof(fbuf), "%.2f", std::clamp(facialIntensity, 0.2f, 1.5f));

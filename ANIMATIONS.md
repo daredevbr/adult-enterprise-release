@@ -1,62 +1,36 @@
-# From a ZIP to a ready library
+# Animation Manager 0.6.0
 
-The mod downloads don't contain animations. **AE-Animation-Manager.exe** converts your local Skyrim Special Edition OStim Standalone material into AE's motion format. It's a separate Windows tool, so your setup EXE can stay in the drawer.
+[Player guide](README.md) · [Guia em português](LEIA-ME.md)
 
-Use packs you trust, with permission for this use. Keep the original ZIPs, work files, licenses and credits. This tool grants no rights over anyone's assets.
+## English
 
-## Get the base first
+If Setup has built the OStimNG base, **you are ready to play**. Avoid adding a second base. Use the manager for optional packs, conversions, verification or a restore. Only convert material you are authorized to use. Keep your original files, notices and credits.
 
-Start at [OStim Standalone by VersuchDrei and contributors](https://github.com/VersuchDrei/OStimNG). We tested [this revision](https://github.com/VersuchDrei/OStimNG/tree/7741d7d5e58d939aab128d28ae200de1f2716b4c). Use **Code → Download ZIP** there or [get that exact ZIP from the authors' repository](https://github.com/VersuchDrei/OStimNG/archive/7741d7d5e58d939aab128d28ae200de1f2716b4c.zip). See the [project license](https://github.com/VersuchDrei/OStimNG/blob/7741d7d5e58d939aab128d28ae200de1f2716b4c/LICENSE) and [credits](https://github.com/VersuchDrei/OStimNG/blob/7741d7d5e58d939aab128d28ae200de1f2716b4c/README.md). The repository is published under GPLv3. Check any separate asset terms before use.
+1. Close the game and launcher. Run `AE-Animation-Manager.exe` outside the runner. Choose your language and the **same installation** you selected in Setup. Check the destination banner. Each runner has its own library.
+2. With an empty library, use **Install base** in Setup, or choose **Add** and select a complete [OStimNG source ZIP from the original project](https://github.com/VersuchDrei/OStimNG/archive/6d9cf3b0befdf085740cc41373d646406cbf5107.zip). Keep the archive outside the game. The converter needs the skeleton, definitions and clips. Do not run scripts from packs.
+3. With the base present, use **Add** for optional packs. Review the changes. Click **Apply changes** and confirm the destination. Let the manager finish and verify the library before you play.
+4. Verify and adopt a manual library to make a backup. Adopted contents remain grouped. For an interrupted change, use **History** to recover before editing. Restoring the whole library includes managed voices.
 
-The complete `data` tree supplies the reference poses, motion, scene definitions and actions. A DLL, loose poses, Skyrim game files or a behavior installer won't do that job. Keep the download outside the game folder. **Do not run any of its scripts or copy its files into the runner.**
+### Supported inputs
 
-## Build once
+- OStim add-ons with compatible clips and definitions. HKX v8 spline or interleaved clips require an original OStim base with source references, a compatible package and the 22 core bones. A loose HKX file or an adopted library without sources is insufficient.
+- Compatible WickedWhims `.package` files with per-participant rotation and zero additional XYZ offsets. Virt-A-Mate Timeline `.json`, `.vap`, `.bvh` and `.var` inputs. For SLAL, use a folder with `slal.json` and `clips` containing OANIM v2 files with 52 or 56 bones.
+- Prepare supported WW, VaM or SLAL material offline in a new folder outside the game, or import directly. Not every scene will match every actor, room or item of furniture.
+- Manage optional voice packs after installing or adopting the library. Review permission and credit before applying. See **Help** for audio formats, limits and recovery.
 
-1. Install AE 0.5.1 using either method in the [setup guide](README.md). Close LARP and the launcher. Allow several GB of free space for conversion and history.
-2. Open `AE-Animation-Manager.exe`. Choose the same LARP folder as in Setup. The runtime folder contains `vise_core.dll` and `larp.exe` or the supported LARP variant. On More Better it is typically `bin`. The tool follows `[vise] plugins_dir`. Check that the folder was recognized.
-3. Pick **ZIP file → Choose base…** and select the full OStim Standalone archive. For an already extracted copy, choose **Folder** first and select its data folder. Pick only one copy of each file.
-4. Click **Build library** and confirm. Leave the game closed until the tool finishes. It reads local files, converts motion to OANM v2, links playable scenes, calculates contact data and verifies the result before activating it.
-5. Click **Verify**. Both **hug** and **kiss** and at least one compatible two-person floor scene must be available. A green check describes the files. In-game eligibility still depends on the situation.
+Keep `AdultEnterprise.Library` next to the runtime and the `AdultEnterprise` folder inside the plugin directory. Leave space for another copy. Changing the runner, plugin directory or module may invalidate confirmation. Scan the destination again. Use the original installation and version to restore its history. Do not move receipts.
 
-## Add or remove a pack
+## Português
 
-One optional example with explicit cross-game retargeting permission is [Open Animations Romance and Erotica](https://github.com/acepleiades/OARE-for-OStim-SA) by **acenetizen (AcePleiades) and Frolique**. Read [the author's actual license](https://github.com/acepleiades/OARE-for-OStim-SA/blob/001be464c1abdc57e6e44f97874648d92ada1825/LICENSE) before downloading. [This is the revision we tested](https://github.com/acepleiades/OARE-for-OStim-SA/tree/001be464c1abdc57e6e44f97874648d92ada1825).
+Se o instalador já preparou a base OStimNG, **você já pode jogar**. Evite adicionar a base duas vezes. Use o gerenciador para incluir pacotes, preparar conversões, conferir a biblioteca ou restaurar uma versão anterior. Converta apenas material autorizado. Guarde fontes, avisos e créditos.
 
-That permission comes with conditions. Keep the notices and credit the authors. The manager retargets motion and normalizes scene data locally. It skips add-on artwork and never substitutes different icon references. The author restricts icon changes and some types of reuse. Sharing or displaying modified material carries additional conditions including source and work-file disclosure. Keep conversions private unless you've reviewed and met all applicable terms. A public download alone says nothing about permission to port it.
+1. Feche o jogo e o launcher. Abra `AE-Animation-Manager.exe` fora do runner. Escolha o idioma e a **mesma instalação** usada no instalador. Confira o destino. Cada runner tem a própria biblioteca.
+2. Se ela estiver vazia, use **Instalar base** no instalador. Para usar arquivos locais, clique em **Adicionar** e selecione um [ZIP completo do projeto original OStimNG](https://github.com/VersuchDrei/OStimNG/archive/6d9cf3b0befdf085740cc41373d646406cbf5107.zip). Mantenha o ZIP fora do jogo. A conversão usa o esqueleto, as definições e os clipes da base. Não execute scripts de pacotes.
+3. Com a base pronta, use **Adicionar** para os complementos. Confira as mudanças, clique em **Aplicar alterações** e confirme o destino. Aguarde a conclusão e verifique a biblioteca antes de jogar.
+4. Se a biblioteca foi montada manualmente, verifique e adote para fazer uma cópia de segurança. O conteúdo adotado permanece agrupado. Se uma operação for interrompida, recupere pelo **Histórico** antes de editar. A restauração da biblioteca inteira inclui as vozes gerenciadas.
 
-- **Add pack…** queues an optional ZIP or folder. **Build library** applies the new set. A pack should contain its own HKX motions and OStim scene JSON. For other archive formats, extract a single authorized variant outside LARP first. The manager doesn't run FOMOD or scripts.
-- **Remove** marks the selected add-on for exclusion. **Keep** cancels that mark. **Reset list** discards pending edits. Choose **Build library** to commit the list. Cached inputs and backups stay outside the live library. The base is required.
-- **Rebuild** recalculates the current set from the cached inputs. If you change the base, check the add-ons again. Unsupported or incomplete scenes can be skipped. A pack contributing no playable scenes is rejected.
-- **Verify** checks the current install, even if a different selection is pending. It checks file identities, motion data, speeds, actor tracks, the named gestures, compatible floor entries and the contact table.
+O gerenciador aceita complementos OStim compatíveis, WickedWhims (`.package`), Virt-A-Mate (`.json`, `.vap`, `.bvh` e `.var` compatíveis) e pastas SLAL com `slal.json` e OANIM v2 de 52 ou 56 ossos em `clips`. No WW, é possível girar cada participante. Os deslocamentos XYZ adicionais devem ser nulos. HKX v8 exige pacote compatível, referências da base OStim original e 22 ossos centrais. Uma biblioteca adotada sem os arquivos de origem não fornece essas referências.
 
-### Reference check
+A conversão offline de WW, VaM e SLAL usa uma nova pasta fora do jogo. As opções em cena dependem dos participantes, posição e ambiente. Para as vozes, instale ou adote a biblioteca primeiro e confira créditos e permissões. Veja formatos e limites em **Ajuda e limites**.
 
-These counts are from local conversion of the two revisions above. No pack is included. Other revisions can produce different totals.
-
-| Selection | Playable scene files | Clips | Compatible floor entries | Directed gestures |
-|---|---:|---:|---:|---|
-| Base only | 278 | 981 | 112 | Both |
-| Base plus OARE | 567 | 2,699 | 185 | Both |
-
-## Restore a previous selection
-
-Open the same folder in the manager and use **Restore previous**. You can step back through successive builds. Restoring the first build returns to an empty library if there wasn't one before. Restore an earlier library with compatible gestures or build a new one before playing with Work Issues.
-
-The manager keeps cached sources and previous sets in `AdultEnterprise.Library` beside `vise_core.dll`. Keep that folder. Each build needs space for a full additional library. In `plugins/AdultEnterprise` (or its counterpart in your configured plugin directory), it manages `animations`, `data`, `icons`, `sounds`, `translations`, `pack-credits` and `ae-library.json`. Existing folders from another library require explicit backup and replacement. It leaves saves, INI settings, appearance presets and alignment files alone.
-
-If the process stops mid-swap, keep the game closed, reopen the manager and click **Recover**. If it reports modified files, make a separate copy of your edits before investigating. It will not silently overwrite them. Use **Restore previous** for packs and **Restore** in AE Setup for the mod itself.
-
-## Command line
-
-The same tool supports local checks and scripted changes. Check the full pack IDs from `--inspect` before using `--remove`. Review every change before adding `--yes`.
-
-```powershell
-$root = 'C:\Games\LARP'
-.\AE-Animation-Manager.exe --inspect $root
-.\AE-Animation-Manager.exe --apply $root --base 'C:\Packs\base.zip' --yes
-.\AE-Animation-Manager.exe --verify $root
-.\AE-Animation-Manager.exe --apply $root --add 'C:\Packs\addon.zip' --yes
-.\AE-Animation-Manager.exe --inspect $root
-```
-
-Use `--help` for all options or `--license` for included notices. Source and build instructions are on the [release page](https://github.com/daredevbr/adult-enterprise-release/releases/tag/v0.5.1).
+Preserve `AdultEnterprise.Library` junto ao executável do runner e `AdultEnterprise` na pasta de plugins. Reserve espaço para uma cópia extra. Se mudar o runner, a pasta de plugins ou o módulo, confira o destino novamente. Use a instalação e a versão originais para recuperar um histórico antigo. Mantenha os recibos no lugar.

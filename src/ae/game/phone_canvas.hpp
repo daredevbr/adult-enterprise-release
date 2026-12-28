@@ -45,7 +45,10 @@ inline Page screen(const Router& r) {
         const auto& content=r.slots[r.owner-1].page;
         if (content.revision) return content;
         p.lang=content.lang;
-        p.title=content.name;
+        if (r.origin==AE_OG_SHORTCUT && r.owner==AE_OG_WI) {
+            p.title="QoS";
+            p.flags=AE_OG_APP;
+        } else p.title=content.name;
         p.subtitle=p.lang==AE_LANG_PT?"Abrindo...":"Opening...";
         return p;
     }
@@ -53,7 +56,7 @@ inline Page screen(const Router& r) {
     p.selected=r.cursor;
     for (U32 i=0;i<capacity;++i) {
         const auto& e=r.slots[i];
-        if (!e.visible()) continue;
+        if (!e.inInbox()) continue;
         if (!p.lang || r.cursor==i+1) p.lang=e.page.lang;
         p.rows.push_back({i+1,(e.page.flags&AE_OG_UNREAD)?U32(AE_OG_MARKED):0u,e.page.name,e.page.preview});
     }
@@ -73,8 +76,16 @@ struct Paint {
 };
 struct Canvas {
     static constexpr float height=.882f;
-    static constexpr U32 navy=0x101F35FF,ink=0x112B41FF,muted=0x51677AFF,paper=0xEDF4F8FF,
-                         teal=0x087772FF,white=0xFFFFFFFF,glow=0x5AE0C9FF,blue=0x155B90FF;
+    struct Palette {
+        U32 header,ink,muted,paper,mark,accent,action,subtitle,detail,back,track,rule;
+    };
+    static constexpr U32 white=0xFFFFFFFF;
+    static constexpr Palette onlygram{
+        0x101F35FF,0x112B41FF,0x51677AFF,0xEDF4F8FF,0x087772FF,0x5AE0C9FF,
+        0x155B90FF,0xCBDCEAFF,0xCBDBE8FF,0xDBE6EEFF,0xC0D3DFFF,0xB8CBD9FF};
+    static constexpr Palette qos{
+        0x552044FF,0x33192FFF,0x705969FF,0xF7F2F5FF,0x933768FF,0xFFCE88FF,
+        0x702558FF,0xF6E2EFFF,0xF6E2EFFF,0xECDDE7FF,0xE7DCE3FF,0xD5CCD8FF};
     float width{},screenAspect{};
     Width getWidth{};
     Page view;
@@ -154,7 +165,7 @@ struct Canvas {
         commands.push_back({x,y,0,size,color,align,std::move(s)});
     }
     struct Line { unsigned group{}; std::string value; bool outgoing{}; };
-    float messages(float y,float maximum) {
+    float messages(float y,float maximum,const Palette& colors,bool task) {
         if (view.bubbles.empty() && view.body.empty()) { sheets=1; return y; }
         std::vector<Line> lines;
         unsigned group=0;
@@ -197,16 +208,16 @@ struct Canvas {
             const auto w=chat?std::clamp(longest+.075f,.20f,.806f):.91f;
             const float x=outgoing?.955f-w:.045f;
             const float h=float(j-i)*step+.018f;
-            round(x,y,w,h,.012f,outgoing?blue:white);
+            round(x,y,w,h,.012f,outgoing?colors.action:task?0xFFEBCFFF:white);
             for (;i<j;++i) {
-                text(lines[i].value,x+.036f,y+.009f,size,w-.072f,outgoing?white:ink);
+                text(lines[i].value,x+.036f,y+.009f,size,w-.072f,outgoing?white:colors.ink);
                 y+=step;
             }
             y+=.029f;
         }
         return y;
     }
-    void choices(float y) {
+    void choices(float y,const Palette& colors) {
         const auto count=unsigned(view.rows.size());
         if (!count) return;
         const float space=.878f-y;
@@ -219,8 +230,8 @@ struct Canvas {
         const float dy=std::min(preferred,space/visible);
         if (visible<count) {
             const float track=dy*visible-.007f;
-            box(.970f,y,.007f,track,0xC0D3DFFF);
-            box(.970f,y+track*start/count,.007f,track*visible/count,blue);
+            box(.970f,y,.007f,track,colors.track);
+            box(.970f,y+track*start/count,.007f,track*visible/count,colors.action);
         }
         for (unsigned i=start;i<start+visible;++i) {
             const auto& r=view.rows[i];
@@ -229,44 +240,58 @@ struct Canvas {
             const bool disabled=r.flags&AE_OG_DISABLED;
             const bool mark=r.flags&AE_OG_MARKED;
             const float h=dy-.007f;
-            round(.045f,y,.91f,h,.010f,active?navy:back?0xDBE6EEFF:white);
-            if (active || mark) round(.065f,y+.014f,.012f,h-.028f,.003f,active?glow:teal);
+            round(.045f,y,.91f,h,.010f,active?colors.header:back?colors.back:white);
+            if (active || mark) round(.065f,y+.014f,.012f,h-.028f,.003f,active?colors.accent:colors.mark);
             const float size=root?.031f:.026f;
             const bool detail=!r.detail.empty();
             text(r.label,.098f,y+(detail?h*.12f:(h-size)*.5f),size,.807f,
-                 active?white:disabled?muted:ink);
-            if (detail) text(r.detail,.098f,y+h*.54f,.021f,.807f,active?0xCBDBE8FF:muted);
-            if (mark && !back) round(.891f,y+.014f,.026f,.015f,.0075f,active?glow:teal);
+                 active?white:disabled?colors.muted:colors.ink);
+            if (detail) text(r.detail,.098f,y+h*.54f,.021f,.807f,active?colors.detail:colors.muted);
+            if (mark && !back) round(.891f,y+.014f,.026f,.015f,.0075f,active?colors.accent:colors.mark);
             y+=dy;
         }
+    }
+    void careerProgress(float y,bool pt) {
+        const auto percent=std::min(view.progress,100u);
+        round(.045f,y,.91f,.088f,.012f,white);
+        text(pt?"Progresso":"Progress",.081f,y+.011f,.025f,.58f,qos.ink);
+        text(std::to_string(percent)+"%",.919f,y+.011f,.025f,.22f,qos.action,2);
+        box(.081f,y+.054f,.838f,.013f,qos.track);
+        box(.081f,y+.054f,.838f*percent/100.f,.013f,qos.mark);
     }
     void layout() {
         commands.clear();
         const bool pt=view.lang==AE_LANG_PT;
         const bool language=view.flags&AE_OG_LANGUAGE_KEY;
-        round(0,0,1,1,.032f,navy);
-        round(.012f,.006f,.976f,.988f,.026f,paper);
-        round(.012f,.006f,.976f,.139f,.026f,navy);
-        box(.012f,.111f,.976f,.035f,navy);
-        text(root?(pt?"CAIXA DE ENTRADA":"INBOX"):"ONLYGRAM",.060f,.022f,.019f,.59f,glow);
+        const bool app=!root && (view.flags&AE_OG_APP);
+        const bool progress=app && (view.flags&AE_OG_PROGRESS);
+        const auto& colors=app?qos:onlygram;
+        round(0,0,1,1,.032f,colors.header);
+        round(.012f,.006f,.976f,.988f,.026f,colors.paper);
+        round(.012f,.006f,.976f,.139f,.026f,colors.header);
+        box(.012f,.111f,.976f,.035f,colors.header);
+        text(root?(pt?"CAIXA DE ENTRADA":"INBOX"):app?"QoS":"ONLYGRAM",.060f,.022f,.019f,.59f,colors.accent);
         text(view.title,.057f,.049f,.043f,.885f,white);
-        text(view.subtitle,.060f,.101f,.023f,.88f,0xCBDCEAFF);
+        text(view.subtitle,.060f,.101f,.023f,.88f,colors.subtitle);
         const auto rows=view.rows.size();
         const float reserve=rows>0?std::min(.252f,float(rows)*.084f):0.f;
-        const auto after=messages(.164f,.705f-reserve);
-        choices(after);
+        // Keep at least three detailed choices visible even on a long, paged task.
+        const float panel=progress?.100f:0.f;
+        if (progress) careerProgress(.164f,pt);
+        const auto after=messages(.164f+panel,.705f-reserve-panel,colors,progress);
+        choices(after,colors);
         if (sheets>1) {
             std::string label=pad?"LB  ":"PgUp  ";
             label+=std::to_string(sheet+1)+" / "+std::to_string(sheets)+(pad?"  RB":"  PgDn");
-            text(label,.935f,.021f,.019f,.36f,glow,2);
+            text(label,.935f,.021f,.019f,.36f,colors.accent,2);
         }
-        box(.05f,.891f,.90f,.0016f,0xB8CBD9FF);
+        box(.05f,.891f,.90f,.0016f,colors.rule);
         const std::string accept=pad?"A":"Enter";
         const std::string back=pad?"B":"Backspace";
         const std::string action=view.hint.empty()?(pt?"Selecionar":"Select"):view.hint;
-        text(accept+"    "+action,.061f,.906f,.024f,.87f,blue);
-        text(back+"    "+(pt?"Voltar":"Back"),.061f,.947f,.021f,.49f,muted);
-        if (language) text(std::string(pad?"X":"Tab")+"    "+(pt?"Idioma":"Language"),.94f,.947f,.021f,.39f,muted,2);
+        text(accept+"    "+action,.061f,.906f,.024f,.87f,colors.action);
+        text(back+"    "+(pt?"Voltar":"Back"),.061f,.947f,.021f,.49f,colors.muted);
+        if (language) text(std::string(pad?"X":"Tab")+"    "+(pt?"Idioma":"Language"),.94f,.947f,.021f,.39f,colors.muted,2);
     }
     void prepare(Page page,bool inbox,bool controller,float aspect,Width widthFn,int turn=0) {
         if (!std::isfinite(aspect) || aspect<=0.f) aspect=16.f/9.f;

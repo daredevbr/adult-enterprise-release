@@ -8,10 +8,9 @@
 namespace ae::game {
 uint64_t Generation::readWith(Query query) {
     vise_gameui_api_v1 ui{};
-    if (!query || !query(&ui,sizeof(ui)) || !ui.ctx || !ui.available ||
-        ui.version!=VISE_GAMEUI_API_VERSION ||
+    if (!query || !query(&ui,sizeof(ui)) ||
         ui.size<offsetof(vise_gameui_api_v1,save_data_get)+sizeof(ui.save_data_get) ||
-        !ui.save_data_get) return 0;
+        ui.version!=VISE_GAMEUI_API_VERSION || !ui.ctx || !ui.available || !ui.save_data_get) return 0;
     char data[4096];
     uint64_t generation{};
     uint32_t count{};
@@ -27,11 +26,14 @@ Generation::Query Generation::resolve() {
     return core ? std::bit_cast<Query>(GetProcAddress(core,"vise_core_get_gameui_api")) : nullptr;
 }
 uint64_t Generation::read() { return readWith(resolve()); }
-bool Generation::interfaceForPrompts(vise_gameui_api_v1& ui) {
-    auto get=resolve();
-    return get && get(&ui,sizeof(ui)) && ui.available && ui.ctx &&
-           ui.version==VISE_GAMEUI_API_VERSION &&
+bool Generation::promptsWith(Query get,vise_gameui_api_v1& ui) {
+    ui={};
+    return get && get(&ui,sizeof(ui)) &&
            ui.size>=offsetof(vise_gameui_api_v1,group_close)+sizeof(ui.group_close) &&
+           ui.version==VISE_GAMEUI_API_VERSION && ui.available && ui.ctx &&
            ui.group_show && ui.group_poll && ui.group_close;
+}
+bool Generation::interfaceForPrompts(vise_gameui_api_v1& ui) {
+    return promptsWith(resolve(),ui);
 }
 }

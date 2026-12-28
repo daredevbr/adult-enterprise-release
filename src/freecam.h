@@ -136,6 +136,7 @@ public:
     }
 
     void disable() {
+        rollDeg_=0;
         if (!active_ && cam_<0) return;
         destroyScriptCam();
         nat::clearFocus();
@@ -406,12 +407,38 @@ public:
 
 
 
+    void framePreset(float heading,int distance,int angle) {
+        if (!active_ || !std::isfinite(heading)) return;
+        setOrbit(true);
+        orbitAzimuthTgt_=wrapPi(heading+kPi+(angle==1?-.64f:angle==2?.64f:0.f));
+        orbitRadiusTgt_=distance==1?3.3f:distance==2?1.38f:2.35f;
+    }
+    bool focusPlane(float distance,float strength) {
+        if (!active_ || cam_<0 || !verified_) return true;
+        if (strength<=0) return releaseDepth();
+        if (!nat::studioDepth(cam_,distance,strength)) {
+            releaseDepth();
+            return false;
+        }
+        depthCamera_=cam_;
+        return true;
+    }
+    void setRoll(float degrees) {
+        if (std::isfinite(degrees)) rollDeg_=std::clamp(degrees,-45.f,45.f);
+    }
+    float roll() const { return rollDeg_; }
     bool    isOrbit() const      { return orbit_; }
     Vector3 getCamPos() const    { return camPos_; }
     float   getCamYawRad() const { return yawRad_; }
     float   getCamPitchRad() const { return pitchRad_; }
 
 private:
+    Cam depthCamera_=-1;
+    bool releaseDepth() {
+        const Cam owner=depthCamera_;
+        depthCamera_=-1;
+        return owner<0 || (owner==cam_ && nat::clearStudioDepth(owner));
+    }
     // Resolve win32u!NtUserGetAsyncKeyState so ViceHook's MinHook detour on user32!GetAsyncKeyState
     // never zeroes FreeCam movement keys (falls back to GetAsyncKeyState if unavailable).
     static bool keyDown(int vk) {
@@ -496,7 +523,7 @@ private:
     void applyCamTransform() {
         if (cam_ < 0) return;
         nat::setCamCoord(cam_, camPos_, false);
-        nat::setCamRot(cam_, Vector3{toGameAngle(pitchRad_), 0.0f, toGameAngle(yawRad_)}, 2, false);
+        nat::setCamRot(cam_, Vector3{toGameAngle(pitchRad_), toGameAngle(rollDeg_*kDeg2Rad), toGameAngle(yawRad_)}, 2, false);
         nat::setCamFov(cam_, fov_);
     }
 
@@ -518,6 +545,7 @@ private:
 
     void destroyScriptCam() {
         if (cam_ >= 0) {
+            releaseDepth();
             if (nat::doesCamExist(cam_)) {
                 nat::setCamActive(cam_, false);
                 nat::destroyCam(cam_, false);
@@ -547,6 +575,7 @@ private:
     float   yawRad_   = 0.0f;
     float   pitchRad_ = 0.0f;
     float   speed_    = 3.0f;
+    float   rollDeg_  = 0.0f;
     float   fov_      = 55.0f;
 
     // Orbit spherical parameters

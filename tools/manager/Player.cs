@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+
 using System;
 using System.Diagnostics;
 using System.Collections.Generic;
@@ -18,7 +19,7 @@ namespace AdultEnterprise.Setup
         {
             try
             {
-                foreach (string name in new[] { "vodka", "game_scarlett_master", "larp" })
+                foreach (string name in new[] { "vodka", "vodka-launcher", "game_scarlett_master", "larp", "larp-launcher" })
                 {
                     Process[] found = inventory(name);
                     foreach (var process in found) process.Dispose();
@@ -61,10 +62,19 @@ namespace AdultEnterprise.Setup
             foreach (string file in Directory.EnumerateFileSystemEntries(path, "*.exe"))
             {
                 string name = Path.GetFileName(file);
-                if (RuntimeName.IsMatch(name) && !NotRuntime.IsMatch(name)) result.Add(file);
+                if (Names.Equals(name, "vodka.exe") || (RuntimeName.IsMatch(name) && !NotRuntime.IsMatch(name)))
+                    result.Add(file);
             }
             result.Sort(Names);
+            Require(result.Count < 2 || !result.Exists(IsVodkaExe), "ambiguous_runner");
             return result;
+        }
+
+        static bool IsVodkaExe(string path) { return Names.Equals(Path.GetFileName(path), "vodka.exe"); }
+
+        internal static bool IsVodka(string root)
+        {
+            return Exists(Path.Combine(Extended(root), "vodka.exe"));
         }
 
         internal static string Outer(string root)
@@ -88,6 +98,7 @@ namespace AdultEnterprise.Setup
             string bin = Path.Combine(outer, "bin");
             bool direct = Candidate(outer), nested = Candidate(bin);
             Require(!direct || !nested, "ambiguous_runner");
+            Require(!nested || !IsVodka(bin), "runner_required");
             Require(nested || (direct && Names.Equals(selected, outer)), "runner_required");
             return Canonical(Extended(nested ? bin : outer));
         }
@@ -131,15 +142,21 @@ namespace AdultEnterprise.Setup
             return config;
         }
 
+        static string[] Parts(string name, string error)
+        {
+            string[] parts = name.Replace('/', '\\').Split('\\');
+            foreach (string part in parts)
+                Require(Regex.IsMatch(part, @"\A[A-Za-z0-9_-][A-Za-z0-9_. -]*\z") &&
+                        !part.EndsWith(".") && !part.EndsWith(" ") && !Device.IsMatch(part), error);
+            return parts;
+        }
+
         internal static string Plugins(string root)
         {
             var config = Config(root);
             string name;
             if (!config.TryGetValue("plugins_dir", out name)) name = "plugins";
-            string[] parts = name.Replace('/', '\\').Split('\\');
-            foreach (string part in parts)
-                Require(Regex.IsMatch(part, @"\A[A-Za-z0-9_-][A-Za-z0-9_. -]*\z") &&
-                        !part.EndsWith(".") && !part.EndsWith(" ") && !Device.IsMatch(part), "invalid_plugins");
+            string[] parts = Parts(name, "invalid_plugins");
             foreach (string reserved in new[] { "mods", "profiles", "scripts", "AdultEnterprise.backup",
                     "AdultEnterprise.Library", "WorkIssues.backup", "TMHT.backup", "AE-WorkIssues-0.5.0" })
                 Require(!Names.Equals(parts[0], reserved), "invalid_plugins");
@@ -150,6 +167,39 @@ namespace AdultEnterprise.Setup
             DirectoryChain(target);
             Require(Names.Equals(Canonical(target), folder), "unsafe_directory");
             return target;
+        }
+
+        // VISE 1.1.0 resolves packages alongside scripts_dir. A declared name
+        // can shadow the loose ASI even when the package's ASI is absent.
+        static void CheckPackages(string root, Dictionary<string, string> config)
+        {
+            string scripts;
+            if (!config.TryGetValue("scripts_dir", out scripts)) scripts = "scripts";
+            var parts = Parts(scripts.TrimEnd('/', '\\'), "invalid_config");
+            string folder = Extended(root);
+            for (int i = 0; i < parts.Length; ++i)
+            {
+                folder = Path.Combine(folder, i == parts.Length - 1 ? "packages" : parts[i]);
+                if (!Exists(folder)) return;
+                Require(IsDirectory(folder), "unsafe_directory");
+            }
+            foreach (string child in Directory.EnumerateDirectories(folder))
+            {
+                if (Path.GetFileName(child) == ".disabled") continue;
+                Require(IsDirectory(child), "unsafe_directory");
+                byte[] bytes = Read(Path.Combine(child, "vise.mod.json"), 64 << 10, true);
+                if (bytes == null) continue;
+                var plugins = Json.Object(bytes).Get("plugins", new List<object>()) as List<object>;
+                Require(plugins != null, "invalid_json");
+                foreach (object entry in plugins)
+                {
+                    string file = entry as string;
+                    Require(!String.IsNullOrWhiteSpace(file), "invalid_json");
+                    string name = file.Substring(file.LastIndexOfAny(new[] { '/', '\\' }) + 1);
+                    Require(!Names.Equals(name, "AdultEnterprise.asi") &&
+                            !Names.Equals(name, "WorkIssues.asi"), "package_conflict");
+                }
+            }
         }
 
         static void CheckConfig(string root)
@@ -163,39 +213,51 @@ namespace AdultEnterprise.Setup
             Require(!config.TryGetValue("profiles_dir", out value) || Names.Equals(value, "profiles"),
                     "invalid_config");
             string lmb = Path.Combine(Extended(Outer(root)), "lmb.toml");
-            if (Exists(lmb))
+            if (!IsVodka(root) && Exists(lmb))
                 Require(!Regex.IsMatch(IniText(lmb), @"(?im)^\s*clean_launch\s*=\s*true\b"), "clean_launch");
             Require(!Exists(Path.Combine(Extended(root), "xinput1_4_orig.dll")), "duplicate_bridge");
+            CheckPackages(root, config);
         }
 
-        // No binary is executed or modified. Check all five entries including the game profile.
-        static readonly Dictionary<string, string> Required = new Dictionary<string, string> {
-            { "xinput1_4.dll", "3839e56216721ff74a2bb3bf916cc10f41640c7556aa20e382651d76c5fcfc0d" },
-            { "ViceHook.dll", "56adbc3049cd710e0d89271b681ff76ac324ab35db83f56a9ba964a218690f17" },
-            { "vise_core.dll", "1f0f980ab49d5ff4bcabae4640a5522fea93af3e78b51cf9c56e7c9fad50cbee" },
-            { "vise-bundle.json", "d102354842d1d2fe2fad90c002d84e1c9c5a41d40461d48d825fc6c80671a775" },
-            { @"profiles\1.0.2.1.json", "4716aff968e8541f5920d983673c901961a6a1db96353110e928ff70d6bdfa22" }
+        // Bind the confirmation to the actual files. A release number is guidance,
+        // not an equality constraint. Read only, without loading a foreign DLL.
+        internal static readonly string[] HostFiles = {
+            "xinput1_4.dll", "ViceHook.dll", "vise_core.dll", "profiles/1.0.2.1.json", "vise-bundle.json"
         };
+
+        static bool X64Library(byte[] data)
+        {
+            if (data.Length < 64 || BitConverter.ToUInt16(data, 0) != 0x5a4d) return false;
+            int pe = BitConverter.ToInt32(data, 60);
+            return pe >= 64 && pe <= data.Length - 26 &&
+                   BitConverter.ToUInt32(data, pe) == 0x4550 && BitConverter.ToUInt16(data, pe + 4) == 0x8664 &&
+                   (BitConverter.ToUInt16(data, pe + 22) & 0x2000) != 0 &&
+                   BitConverter.ToUInt16(data, pe + 24) == 0x20b;
+        }
 
         internal static string Host(string root)
         {
             var runners = Runners(root);
             Require(runners.Count > 0, "runner_required");
-            string stamp = "";
+            string stamp = IsVodka(root) ? "vodka/" : "larp/";
             foreach (string exe in runners)
             {
                 RequireX64(exe);
-                stamp += Identity(exe);
+                stamp += Path.GetFileName(exe).ToUpperInvariant() + "/" + Identity(exe) + "/";
             }
             CheckConfig(root);
             Require(IsDirectory(Path.Combine(Extended(root), "profiles")), "missing_dependency");
-            foreach (var pin in Required)
+            foreach (string name in HostFiles)
             {
-                string path = Path.Combine(Extended(root), pin.Key);
-                string hash = Hash(Read(path, 16 << 20, true));
-                Require(hash != null, "missing_dependency");
-                Require(hash == pin.Value, "wrong_bundle");
-                stamp += hash;
+                string path = Path.Combine(Extended(root), name.Replace('/', '\\'));
+                byte[] data = Read(path, BinaryLimit, true);
+                if (data == null && name == "vise-bundle.json") { stamp += "-"; continue; }
+                Require(data != null, "missing_dependency");
+                if (name.EndsWith(".dll", StringComparison.Ordinal))
+                    Require(X64Library(data), "wrong_bundle");
+                else if (name != "vise-bundle.json")
+                    Require(data.Length > 0, "wrong_bundle");
+                stamp += Hash(data);
             }
             return stamp + Hash(Read(Path.Combine(Extended(root), "vise.ini"), 256 << 10, true));
         }
@@ -267,6 +329,7 @@ namespace AdultEnterprise.Setup
                     ex.Message == "unexpected_file" || ex.Message == "wrong_bundle" ||
                     ex.Message == "duplicate_bridge" || ex.Message == "unknown_owner" ||
                     ex.Message == "duplicate_layout" || ex.Message == "alternate_location" ||
+                    ex.Message == "package_conflict" ||
                     ex.Message == "clean_launch" || ex.Message == "invalid_config")
             {
                 view["blocked"] = ex.Message;

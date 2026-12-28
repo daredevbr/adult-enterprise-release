@@ -342,6 +342,9 @@ enum class Str : uint16_t {
     SceneSearch,
     SceneFurniture,
     SceneAutoMode,
+    SceneMeter,
+    SceneMeterPause,
+    SceneMeterResume,
     SceneEnd,
     SceneFooterFmt,
 
@@ -923,6 +926,12 @@ inline constexpr const char* kTable[kStrCount][kLangCount] = {
     {"Select Furniture", "Choisir meuble", "Möbel wählen", "Scegli mobili", "Elegir mueble", "Escolher móvel", "Wybierz mebel", "Выбор мебели", "가구 선택", "家具選択", "选择家具", "選擇家具"},
     /* SceneAutoMode */
     {"Auto-Mode", "Mode Auto", "Auto-Modus", "Modalità Auto", "Modo Auto", "Modo Auto", "Tryb Auto", "Авто-режим", "자동 모드", "オートモード", "自动模式", "自動模式"},
+    /* SceneMeter */
+    {"Orgasm meter", "Jauge d’orgasme", "Orgasmusleiste", "Barra orgasmo", "Barra de orgasmo", "Barra de orgasmo", "Pasek orgazmu", "Шкала оргазма", "오르가슴 게이지", "絶頂ゲージ", "高潮进度", "高潮進度"},
+    /* SceneMeterPause */
+    {"← → Rate   Enter Pause", "← → Rythme   Entrée Pause", "← → Tempo   Enter Pause", "← → Ritmo   Invio Pausa", "← → Ritmo   Intro Pausar", "← → Ritmo   Enter Pausar", "← → Tempo   Enter Pauza", "← → Темп   Enter Пауза", "← → 속도   Enter 일시 정지", "← → 速度   Enter 一時停止", "← → 速度   Enter 暂停", "← → 速度   Enter 暫停"},
+    /* SceneMeterResume */
+    {"← → Rate   Enter Resume", "← → Rythme   Entrée Reprendre", "← → Tempo   Enter Weiter", "← → Ritmo   Invio Riprendi", "← → Ritmo   Intro Reanudar", "← → Ritmo   Enter Retomar", "← → Tempo   Enter Wznów", "← → Темп   Enter Продолжить", "← → 속도   Enter 계속", "← → 速度   Enter 再開", "← → 速度   Enter 继续", "← → 速度   Enter 繼續"},
     /* SceneEnd */
     {"End Scene", "Terminer scène", "Szene beenden", "Termina scena", "Terminar escena", "Encerrar cena", "Zakończ scenę", "Завершить сцену", "장면 종료", "シーン終了", "结束场景", "結束場景"},
     /* SceneFooterFmt */

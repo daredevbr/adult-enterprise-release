@@ -78,6 +78,13 @@ constexpr uint64_t IS_CAM_RENDERING                      = 0x3AC92C60BBEA0759ull
 constexpr uint64_t GET_GAMEPLAY_CAM_COORD                = 0xF467A691A6ACDFDFull;
 constexpr uint64_t GET_GAMEPLAY_CAM_ROT                  = 0xA7D6A859FDAD2D4Aull;
 constexpr uint64_t GET_GAMEPLAY_CAM_FOV                  = 0x311391AF095691A5ull;
+// OStimGTA v5.5.0, src/natives.h, 1.0.2.1. Optional studio natives.
+constexpr uint64_t SET_CAM_DOF_PARAMS                    = 0x0B0E404D1B486BA1ull;
+// VISE 1.1.0 sdk/include/vise_natives.hpp, CAMERA::_CLEAR_CAM_DOF_PARAMS.
+constexpr uint64_t CLEAR_CAM_DOF_PARAMS                  = 0x2CF00221E03938D8ull;
+constexpr uint64_t GET_CLOCK_HOURS                       = 0x3D4E6E6637D30DF7ull;
+constexpr uint64_t GET_INTERIOR_FROM_ENTITY              = 0xA89B909E4BE89767ull;
+constexpr uint64_t DRAW_LIGHT_WITH_RANGE                 = 0xF206D80B2D261FB3ull;
 constexpr uint64_t GET_FINAL_RENDERED_CAM_COORD          = 0x13D4BE90ACAD1FDAull;
 constexpr uint64_t GET_FINAL_RENDERED_CAM_ROT            = 0x7A22D9359FD97A42ull;
 constexpr uint64_t GET_FINAL_RENDERED_CAM_FOV            = 0xE1AF7095FB508868ull;
@@ -456,6 +463,60 @@ inline Vector3 getGameplayCamRot(int rotOrder = 2) {
 }
 inline float getGameplayCamFov() {
     return vh::invoke<float>(nid::GET_GAMEPLAY_CAM_FOV);
+}
+// OStimGTA 5.7.0 (baf15f5), photomode.h. A zero-strength setter still
+// allocates custom depth. Use the dedicated release on the AE-owned camera.
+inline bool clearStudioDepth(Cam cam) {
+    static bool failed=false;
+    if (failed || cam<=0 || !nativeExists(nid::DOES_CAM_EXIST) ||
+        !nativeExists(nid::CLEAR_CAM_DOF_PARAMS)) return false;
+    __try {
+        if (!doesCamExist(cam)) return false;
+        vh::invoke<void>(nid::CLEAR_CAM_DOF_PARAMS,cam);
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        failed=true;
+        return false;
+    }
+}
+
+// 12 VM slots, each scalar in the low word. Only for an owned script camera.
+inline bool studioDepth(Cam cam,float distance,float amount) {
+    static bool failed=false;
+    if (failed || cam<=0 || !(amount>0.f) || !nativeExists(nid::SET_CAM_DOF_PARAMS) ||
+        !nativeExists(nid::CLEAR_CAM_DOF_PARAMS) || !nativeExists(nid::DOES_CAM_EXIST) ||
+        !std::isfinite(distance+amount) || distance<.1f) return false;
+    const auto slot=[](float v) {
+        uint32_t raw{};
+        std::memcpy(&raw,&v,sizeof(v));
+        return uint64_t(raw);
+    };
+    const float nearPlane=std::max(.05f,distance*.87f);
+    alignas(16) uint64_t planes[12]={slot(nearPlane),slot(std::max(nearPlane+.05f,distance*1.19f)),
+        slot(std::max(.01f,nearPlane*.5f)),slot(distance+std::max(.5f,distance*1.5f)),
+        slot(std::clamp(amount,0.f,1.f)),uint64_t(amount>0.f)};
+    __try {
+        if (!doesCamExist(cam)) return false;
+        vh::invoke<void>(nid::SET_CAM_DOF_PARAMS,cam,reinterpret_cast<Any>(planes));
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        failed=true;
+        return false;
+    }
+}
+inline bool studioDim(Ped ped) {
+    if (ped.valid() && nativeExists(nid::GET_INTERIOR_FROM_ENTITY) &&
+        vh::invoke<int>(nid::GET_INTERIOR_FROM_ENTITY,ped)>0) return true;
+    if (!nativeExists(nid::GET_CLOCK_HOURS)) return false;
+    const int hour=vh::invoke<int>(nid::GET_CLOCK_HOURS);
+    return hour>=0 && hour<24 && (hour>=19 || hour<7);
+}
+inline bool drawLightWithRange(Vector3 pos,int r,int g,int b,float range,float intensity) {
+    if (!std::isfinite(pos.x+pos.y+pos.z+range+intensity) || intensity<=0 || range<=0 ||
+        !nativeExists(nid::DRAW_LIGHT_WITH_RANGE)) return false;
+    vh::invoke<void>(nid::DRAW_LIGHT_WITH_RANGE,pos,std::clamp(r,0,255),std::clamp(g,0,255),
+                     std::clamp(b,0,255),std::clamp(range,.1f,35.f),std::clamp(intensity,0.f,25.f));
+    return true;
 }
 inline Vector3 getFinalRenderedCamCoord() {
     return vh::invoke<Vector3>(nid::GET_FINAL_RENDERED_CAM_COORD);

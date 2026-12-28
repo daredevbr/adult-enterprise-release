@@ -34,6 +34,7 @@ struct Space {
     static bool inSeat(const AePlace&,AePoint);
     static bool freeSurface(const AePlace&,AePoint,std::span<const Body>);
     static bool arrived(const AePlace&,const Body&,const Body&);
+    static U32 danceFloor(const AePlace&,const Body&,const Body&,std::span<const Body>);
     static AePose lead(const AePlace&,const AeStep&);
     static AePose guest(const AePlace&,const AeStep&,float height);
     static std::optional<AePoint> hand(const AePlace&,const AeHand&,float wristZ,float height,bool male);

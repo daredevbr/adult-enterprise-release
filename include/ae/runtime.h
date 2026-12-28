@@ -1,6 +1,6 @@
 #ifndef AE_RUNTIME_H
 #define AE_RUNTIME_H
-/* Adult Enterprise 0.5.0, ABI C x64. Apenas na fibra cooperativa de script.
+/* Adult Enterprise 0.6.0, ABI C x64. Apenas na fibra cooperativa de script.
    Inicialize estruturas com zero. Os ponteiros de entrada valem só durante a chamada.
    Todas as distâncias estão em metros, ângulos em radianos e tempos em ms. */
 #include <stdint.h>
@@ -10,7 +10,7 @@ extern "C" {
 #define AE_MODULE L"AdultEnterprise.asi"
 #define AE_ENTRY "AdultEnterpriseGetApi"
 #define AE_RUNTIME_MAJOR 2u
-#define AE_RUNTIME_VERSION 0x000500u
+#define AE_RUNTIME_VERSION 0x000600u
 #define AE_MAX_PIECES 96u
 #define AE_MAX_STEPS 64u
 #define AE_MAX_PLACES 32u
@@ -38,7 +38,11 @@ enum AeStage {
 enum AeReason {
     AE_NONE=0, AE_VOLUNTARY=1, AE_GESTURE_DONE=2, AE_CANCELLED=3, AE_ACTOR_LOST=4,
     AE_OCCUPIED=5, AE_CLIP_MISSING=6, AE_CLIENT_GONE=7, AE_AUTO_END=8,
-    AE_WORLD_BLOCKED=9, AE_TIMEOUT=10, AE_RESTORE_FAILED=11, AE_NO_MATCH=12
+    AE_WORLD_BLOCKED=9, AE_TIMEOUT=10, AE_RESTORE_FAILED=11, AE_NO_MATCH=12,
+    /* Só em AE_INTERRUPTED após AE_HELD e AE_RELEASE da particular de prova.
+       Dupla original solta, protagonista na origem, retorno do convidado por
+       confirmar. Não concede avanço, crédito nem autorização de movimento. */
+    AE_RETURN_UNVERIFIED=13
 };
 enum AeCommand {
     AE_CANCEL=1, AE_COMPLETE_GESTURE=2, AE_NEXT=3, AE_RELEASE=4, AE_ABANDON=5
@@ -88,6 +92,15 @@ typedef struct AeLocalizedRequest {
     AeRequest request;
     uint32_t language, reserved;
 } AeLocalizedRequest;
+/* Extensão opcional do WI. Informe o tamanho completo em localized.request.size.
+   Ambos os reserved ficam zerados. Apenas a dupla de missão no Jack of Hearts.
+   A prova aceita SEATED e EXTRA. A avaliação aceita somente EXTRA. Não reutilizar
+   reservas de atendimento comum. O provedor anterior recusa o novo tamanho. */
+enum AeWiMission { AE_WI_TRIAL=1, AE_WI_REVIEW=2 };
+typedef struct AeMissionRequest {
+    AeLocalizedRequest localized;
+    uint32_t mission, reserved;
+} AeMissionRequest;
 typedef struct AeHost {
     uint32_t size, version, capabilities, state; /* state = AeResult */
     uint64_t generation;
@@ -127,5 +140,6 @@ typedef int32_t (*AeRuntimeEntry)(uint32_t major, uint32_t bytes, AeRuntime* out
 static_assert(sizeof(AeRuntime)==112 && sizeof(AeHost)==32 && sizeof(AeStatus)==56);
 static_assert(sizeof(AeRequest)==120 && sizeof(AePiece)==16 && sizeof(AeActor)==24);
 static_assert(sizeof(AeLocalizedRequest)==128);
+static_assert(sizeof(AeMissionRequest)==136);
 #endif
 #endif

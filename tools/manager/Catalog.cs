@@ -58,7 +58,7 @@ namespace AdultEnterprise.Setup
             foreach (var item in inventory)
             {
                 if (++count % 100 == 1)
-                    progress?.Invoke("Checking scenes and tracks…  " + count + " / " + inventory.Count);
+                    progress?.Invoke("Conferindo cenas e trilhas…  " + count + " / " + inventory.Count);
                 if (item.Value == null) continue;
                 try
                 {

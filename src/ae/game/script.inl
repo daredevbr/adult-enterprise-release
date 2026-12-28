@@ -25,7 +25,13 @@ static bool allowCommand(const ui::UiCommand& cmd) {
         c.choose(cmd.intArg);
 
         return false;
-    case Cmd::NAVIGATE_SCENE: case Cmd::JUMP_TO_SCENE: case Cmd::SPEED_DELTA:
+    case Cmd::VOICE: case Cmd::BIND:
+    case Cmd::EFFECTS: case Cmd::ENSEMBLE: case Cmd::PLACEMENT:
+    case Cmd::STUDIO: case Cmd::CAMERA_SELECT: return c.r.kind==AE_EXTRA && c.live() && c.pair();
+    case Cmd::SCENE_PART: case Cmd::SPEED_SELECT:
+    case Cmd::FAVORITE_TOGGLE: case Cmd::FAVORITE_PLAY: case Cmd::FAVORITE_REMOVE:
+    case Cmd::PLAYLIST:
+    case Cmd::NAVIGATE_SCENE: case Cmd::JUMP_TO_SCENE: case Cmd::SPEED_DELTA: case Cmd::METER_ADJUST:
     case Cmd::SWAP_ROLES: case Cmd::TOGGLE_FREECAM: case Cmd::TOGGLE_AUTOMODE:
     case Cmd::TRIGGER_PULLOUT: case Cmd::TOGGLE_UNDRESS:
     case Cmd::ALIGN_ADJUST: case Cmd::ALIGN_RESET: case Cmd::ALIGN_SAVE:
@@ -47,6 +53,7 @@ static bool allowCommand(const ui::UiCommand& cmd) {
 
 struct ScriptPort final : ae::runtime::Port {
     using Plan=ae::runtime::Plan;
+    using Restoration=ae::runtime::Restoration;
     using Closet=ae::runtime::Closet;
     using U32=uint32_t;
     bool enabled{};
@@ -54,6 +61,7 @@ struct ScriptPort final : ae::runtime::Port {
     ae::game::Generation generation;
     garments::Streaming streaming;
     ae::runtime::FloorMotion motion;
+    ae::runtime::ReturnReadback lastReturn;
 
     static bool scriptConsumer() noexcept {
         // ViceHook returns zero cells outside a registered script. A client
@@ -92,13 +100,33 @@ struct ScriptPort final : ae::runtime::Port {
             g_freeCam.isActive() || g_playerHiddenForScene || g_ui.hasCommands() ||
             g_sigOpenStartMenu.load() || g_menuKeyDownTick.load()!=0);
         const bool gameTime=enabled && world && nativeExists(ae::game::ids::GET_GAME_TIMER);
+        if (gameTime && (caps&AE_CAP_NATIVE) && g_tracks.pairReady(world,now)) caps|=AE_CAP_PAIR_DANCE;
         if (gameTime && g_engineReady && nativeExists(ae::game::ids::GET_PED_BONE_COORDS) &&
             nativeExists(ae::game::ids::IS_CONTROL_PRESSED) && nativeExists(ae::game::ids::GET_FRAME_TIME))
             caps|=AE_CAP_DANCE_OBSERVER;
         const bool focus=enabled && world && ActivityControls::focused();
         if (!focus || manual || g_commission.ticket) motion.reset();
+        const bool paused=gameTime && g_commission.ticket && g_commission.r.kind==AE_EXTRA &&
+            nativeExists(ae::game::ids::_GET_PAUSE_STATE_FLAGS) &&
+            vh::invoke<BOOL>(ae::game::ids::_GET_PAUSE_STATE_FLAGS)!=FALSE;
         return {world,now,caps,manual,false,focus,gameTime,
-                gameTime?vh::invoke<U32>(ae::game::ids::GET_GAME_TIMER):0};
+                gameTime?vh::invoke<U32>(ae::game::ids::GET_GAME_TIMER):0,paused};
+    }
+    void suspendExtra(bool resuming) override {
+        auto& c=g_commission;
+        if (!c.ticket || c.r.kind!=AE_EXTRA) return;
+        const bool already=g_extraPaused.exchange(true,std::memory_order_acq_rel);
+        if (!already || resuming) {
+            c.playable=false;
+            c.missingSince=0;
+            c.input.close();
+            c.resetKeys();
+            g_ui.setOwner(c.ticket); // Discard menu commands queued before the pause.
+        }
+        if (resuming) {
+            skel::scriptReceipts.discontinuity();
+            logLine("[Adult Enterprise] Extra pause=resume awaiting=poses");
+        }
     }
     bool valid(AeActor a,bool player) override {
         auto ped=ref(a);
@@ -108,6 +136,52 @@ struct ScriptPort final : ae::runtime::Port {
     }
     bool storyPair(AeActor active,AeActor guest) override {
         return GameVenue::storyPair(active,guest);
+    }
+    bool mayAwaitPair(AeActor player,AeActor guest) override {
+        // This only permits a read on a later frame. A positive replacement
+        // or death is definitive. Unknown model/height during loading is not.
+        const auto active=nat::playerPedId();
+        if (active.valid() && active!=ref(player)) return false;
+        for (auto actor:{player,guest}) {
+            const auto ped=ref(actor);
+            if (!ped.valid()) return false;
+            if (!nat::doesEntityExist(ped)) continue;
+            const auto model=nat::getEntityModel(ped);
+            if ((model && model!=actor.model) || nat::isPedDeadOrDying(ped) ||
+                (ped==ref(guest) && nat::isPedAPlayer(ped))) return false;
+        }
+        return true;
+    }
+    void reportExit(const ae::runtime::TrialExit& t,uint64_t now,U32 prior,U32 reason,
+                    Restoration result) noexcept override {
+        const auto& p=lastReturn;
+        char line[384]{};
+        std::snprintf(line,sizeof(line),
+            "[Adult Enterprise] TrialReturn held=%u release=%u prior=%u reason=%u result=%u "
+            "ms=%llu gaps=%u reads=%u trip=%u first=%u attempts=%u unlocks=%u "
+            "body=%u free=%u local=%u room=%u clip=%u threadMismatch=%u",
+            U32(t.held),U32(t.requested),prior,reason,U32(result),
+            static_cast<unsigned long long>(t.started && now>=t.started?now-t.started:0),
+            t.gaps,t.reads,U32(p.started),U32(p.guestFirst),p.attempts,p.unlocks,
+            p.body,p.free,p.local,p.room,U32(p.clip),U32(p.threadMismatch));
+        logLine(line);
+        lastReturn={};
+    }
+    bool missionPair(AeActor active,AeActor guest) override {
+        using namespace ae::game::ids;
+        if (!ae::game::distinctPair(active,guest) || guest.model!=ae::game::clubOwnerModel ||
+            !nativeExists(_GET_PLAYER_CHARACTER_HASH) || !nativeExists(_GET_PERSCHAR_MODEL_NAME) ||
+            !nativeExists(nid::IS_PED_MALE) || !GameVenue::samePed(active) || !GameVenue::samePed(guest))
+            return false;
+        const auto other=ref(guest);
+        return vh::invoke<U32>(_GET_PLAYER_CHARACTER_HASH,0u)==ae::game::woman.persChar &&
+               GameVenue::storyModel(active,ae::game::woman) &&
+               nat::playerPedId()==ref(active) && !nat::isPedAPlayer(other) &&
+               safety::isAdultLivingHumanPed(other) && nat::isPedMale(other) &&
+               GameVenue::samePed(guest);
+    }
+    std::vector<AeStep> pairSteps(AeActor active,AeActor guest) override {
+        return g_tracks.pairSteps(active,guest);
     }
     int read(AeActor a,const Closet& c,AePiece* out,U32 capacity) override {
         return garments::read(ref(a),c,out,capacity);
@@ -182,14 +256,23 @@ struct ScriptPort final : ae::runtime::Port {
 
 
         c.playable=o.mask==3;
+        if (p.req.kind==AE_EXTRA && c.playable && focus &&
+            g_extraPaused.exchange(false,std::memory_order_acq_rel)) {
+            c.input.close();
+            g_ui.setOwner(c.ticket);
+        }
+        o.photoPaused=p.req.kind==AE_EXTRA && (g_studio.paused || g_thread.waitingForChoice());
         if (c.playable || !focus) c.missingSince=0;
         else if (!c.missingSince) c.missingSince=GetTickCount64();
-        else if (GetTickCount64()-c.missingSince>2500) return {0,AE_CLIP_MISSING};
+        else if (GetTickCount64()-c.missingSince>ae::runtime::timeouts::missingPose)
+            return {0,AE_CLIP_MISSING};
         auto action=c.input.sample(p,status,focus,c.playable);
         if (action==ae::runtime::Controls::Cancel) o.reason=AE_CANCELLED;
         if (action==ae::runtime::Controls::Stop) o.ended=o.voluntary=true;
         return o;
     }
+
+
 
 
 
@@ -241,6 +324,8 @@ struct ScriptPort final : ae::runtime::Port {
         const auto now=GetTickCount64();
         if (begin) {
             if (ae::runtime::paired(p.req.kind) && !withinReach(p.req)) return {0,AE_ACTOR_LOST};
+            finishAfterEffects();
+            lastReturn={};
             c.begin(p,s);
             if (auto reason=c.reservation.start(g_venue,p,now)) return {0,reason};
             if (c.quiet()) {
@@ -273,28 +358,54 @@ struct ScriptPort final : ae::runtime::Port {
         }
         return observe(p,s,focus,g_skelMgr);
     }
+    template<class Poses>
+    static ae::runtime::ExitAck fadeFrame(const Plan& p,const AeStatus& s,ae::runtime::ExitStep step,
+                                          bool focus,Poses& poses) {
+        using ae::runtime::ExitAck;
+        auto& c=g_commission;
+        if (!c.ticket || c.ticket!=s.ticket || !c.scene || !c.quiet() || c.broken || !g_thread.isActive() ||
+            !c.pair() || !c.live() || !c.allowed(g_thread.currentNode(),g_thread.speedIndex(),false,false))
+            return ExitAck::Lost;
+        if (c.input.sample(p,s,focus,true)==ae::runtime::Controls::Cancel) return ExitAck::Cancel;
+        const auto& pair=g_thread.actors();
+        return poses.fadePair(pair[0].ped,pair[1].ped,step,c.exitSample);
+    }
+    ae::runtime::ExitAck fade(const Plan& p,const AeStatus& s,ae::runtime::ExitStep step,bool focus) override {
+        auto result=fadeFrame(p,s,step,focus,g_skelMgr);
+        if (result==ae::runtime::ExitAck::Applied && !step.verify)
+            for (int i=0;i<2;++i) face_driver::fadeActorLayer(i,g_skelMgr.getActorSkelObj(g_thread.actors()[i].ped),
+                                                              1.f-step.weight);
+        return result;
+    }
     bool released(const ae::runtime::Environment& env) override {
         return g_commission.input.released(env);
     }
-    bool restore(const Plan&,bool hold,bool returnActors) override {
+    bool awaitingReturn(const Plan& p,const AeStatus& s,uint64_t now) override {
+        return ae::runtime::awaitingBoothReturn(g_commission.reservation,g_venue,g_tracks,p,s,now);
+    }
+    Restoration restore(const Plan& plan,bool hold,bool returnActors) override {
         auto& c=g_commission;
-        if (!c.ticket) return true;
+        if (!c.ticket) return plan.mission && plan.req.kind==AE_SEATED ?
+            Restoration::Failed : Restoration::Complete;
         c.input.close();
-        c.performance.release(g_tracks);
-        if (hold && c.reservation.hold(g_venue)) return true;
+        c.performance.release(g_tracks,hold && plan.mission==AE_WI_TRIAL);
+        if (hold && c.reservation.hold(g_venue)) return Restoration::Complete;
+        if (hold && plan.mission==AE_WI_TRIAL) return Restoration::WaitingForSeat;
         bool restored=!hold;
         c.returnActors=returnActors;
         if (c.scene) {
             stopActiveScene(!c.quiet());
             if (!c.quiet()) restored=confirmOutfits() && restored;
             c.forget();
-            if (ae::game::Generation::read()!=c.r.generation) { discard(); return false; }
+            if (ae::game::Generation::read()!=c.r.generation) { discard(); return Restoration::Failed; }
             g_thread.applyConfig(g_cfg);
         }
 
 
 
-        c.reservation.release(g_venue,returnActors && ae::runtime::allowReturn());
+        const auto result=c.reservation.finish(g_venue,returnActors && ae::runtime::allowReturn(),
+            plan.mission==AE_WI_TRIAL && plan.req.kind==AE_SEATED ? &lastReturn : nullptr);
+
 
 
 
@@ -304,9 +415,10 @@ struct ScriptPort final : ae::runtime::Port {
 
 
 
-        return restored;
+        return restored ? result : Restoration::Failed;
     }
     void discard() noexcept override {
+
 
 
 
@@ -317,12 +429,17 @@ struct ScriptPort final : ae::runtime::Port {
         if (!c.ticket) return;
         if (c.scene) {
             c.forget();
+            endEffects(false);
+            garments::clearEnsembles();
             g_thread.abandon();
             g_skelMgr.clearAll();
             g_facial.clearAll();
             g_exprDirector.clearAll();
             g_audio.stopAll();
+            g_vocals={};
+            g_audioGeneration=0;
             g_scriptedSceneCamMode=false;
+            g_studio={};
             g_freeCam=FreeCam{};
             g_sceneZoomCam=SceneZoomCam{};
             g_sceneActive.store(false);

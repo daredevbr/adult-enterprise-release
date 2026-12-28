@@ -1,6 +1,6 @@
 #ifndef AE_ONLYGRAM_H
 #define AE_ONLYGRAM_H
-/* Adult Enterprise 0.5 · Onlygram 1. ABI C x64, fibra de script.
+/* Adult Enterprise 0.6 · Onlygram 1. ABI C x64, fibra de script.
    Negociar separadamente da ABI 2 de cenas no mesmo AE_MODULE.
    O handle vem de AeRuntime.open. Todos os ponteiros são emprestados até
    o retorno de present. UTF-8 terminado por NUL. Limites em bytes sem NUL.
@@ -18,8 +18,14 @@ extern "C" {
 enum AeOgChannel { AE_OG_WI=1, AE_OG_TMHT=2 };
 enum AeOgFlags {
     AE_OG_UNREAD=1, AE_OG_LANGUAGE_KEY=2,
-    /* Somente após interação no Onlygram, inclusive progresso anterior validado. */
-    AE_OG_UNLOCKED=4, AE_OG_SUSPEND=8
+    /* O dono valida o acesso. QoS é independente da leitura da conversa. */
+    AE_OG_UNLOCKED=4, AE_OG_SUSPEND=8,
+    /* Extensões opcionais do WI. APP identifica páginas do QoS, pela grade
+       ou por link, com UNLOCKED e sem balões. Na raiz use EXIT. NO_THREAD
+       retira só a conversa da caixa (inclusive antes da primeira mensagem).
+       PROGRESS exige APP e usa AeOgView.reserved para o percentual 0..100.
+       Um AE anterior rejeita esses flags com AE2_INVALID. */
+    AE_OG_APP=16, AE_OG_NO_THREAD=32, AE_OG_PROGRESS=64
 };
 enum AeOgRowFlags { AE_OG_BACK_ROW=1, AE_OG_MARKED=2, AE_OG_DISABLED=4 };
 enum AeOgOrigin { AE_OG_INBOX=1, AE_OG_SHORTCUT=2 };

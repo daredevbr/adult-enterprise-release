@@ -1,5 +1,10 @@
 // src/ostim_thread.h — Core OStim scene playback thread: actor locking, transition queue,
 // annotation dispatch, excitement/climax, AutoMode, rhythmic foley & thread-safe UI snapshot.
+// Adult Enterprise, 2026-12-28. Preserve explicitly selected finish clips.
+// Adult Enterprise, 2026-12-27. Adapted OStimGTA 5.7.0 (baf15f5) rhythm,
+// explicit self-actions and audio attribution to the confirmed AE timeline.
+// Adult Enterprise, 2026-12-23. Changes to track authored gaze and actor-local presentation time.
+// Based on OStimGTA (GPL-3.0-only). See NOTICE.md.
 #pragma once
 
 #include <algorithm>
@@ -16,6 +21,11 @@
 #include <vector>
 
 #include "config.h"
+#include "ae/core/meter.hpp"
+#include "ae/core/posture.hpp"
+#include "ae/game/expression_timing.hpp"
+#include "ae/game/placement.hpp"
+#include "ae/game/rhythm.hpp"
 #include "i18n.h"
 #include "natives.h"
 #include "ostim_alignment.h"
@@ -47,6 +57,7 @@ struct ActorFloorDef {
 struct ThreadActorState;
 
 struct ThreadCallbacks {
+    std::function<void(int)> onEffectPeak;
     std::function<bool(const SceneNode*, int speed, bool swap)> canEnter;
     std::function<bool(const SceneNode*)> canList;
     std::function<void()> onRouteLost;
@@ -80,6 +91,8 @@ struct ThreadCallbacks {
     std::function<bool(float& outMinZ)>                                            onQuerySceneMinBodyZ;
     std::function<void(Ped ped, const std::vector<SavedCharacterExpr>& exprs)>     onReapplyExprs;
     std::function<void(Ped ped)>                                                   onDeleteSpawnedPed;
+    // A collective sound has no emitter. Only one callback receives each event.
+    std::function<void(const std::string& category, Vector3 pos, bool isFemale, Ped emitter)> onPlaySoundFrom;
 };
 
 enum class AutoModeStage : uint8_t {
@@ -107,6 +120,35 @@ struct ThreadActorState {
     int         climaxCount   = 0;
     bool        isClimaxing   = false;
     float       climaxTimer   = 0.0f;
+    ae::game::ExpressionTiming expression{};
+    float faceElapsed{.05f};
+    bool hasExplicitLook{};
+    int partnerSlot{-1};
+
+    void restoreLook(const SceneActorDef* def) {
+        lookPitch = lookYaw = 0.f;
+        hasExplicitLook = false;
+        if (!def) return;
+        const float pitch = def->lookUp - def->lookDown;
+        const float yaw = def->lookLeft - def->lookRight;
+        if (!std::isfinite(pitch) || !std::isfinite(yaw)) return;
+        lookPitch = std::clamp(pitch/90.f, -1.f, 1.f);
+        lookYaw = std::clamp(yaw/90.f, -1.f, 1.f);
+        hasExplicitLook = def->authoredLook || pitch != 0.f || yaw != 0.f;
+    }
+
+    void setLook(const std::string& args) {
+        const char* first = args.c_str();
+        char* end = nullptr;
+        const float pitch = std::strtof(first, &end);
+        if (end == first || *end != ',') return;
+        const char* second = end + 1;
+        const float yaw = std::strtof(second, &end);
+        if (end == second || *end || !std::isfinite(pitch) || !std::isfinite(yaw)) return;
+        lookPitch = std::clamp(pitch/90.f, -1.f, 1.f);
+        lookYaw = std::clamp(yaw/90.f, -1.f, 1.f);
+        hasExplicitLook = true;
+    }
 
     float            moanCooldown  = 2.0f;
     bool             undressed     = false;
@@ -123,6 +165,7 @@ struct ThreadActorState {
     float       targetBodySize   = 1.0f;
     float       lastAppliedSize  = 1.0f;
     float       sceneActorScale  = 1.0f;
+    ae::game::placement::Entry placement{};
 
     float       lookPitch     = 0.0f;   // normalized -1..1 (+up, -down)
     float       lookYaw           = 0.0f;   // normalized -1..1 (+left, -right)
@@ -180,6 +223,7 @@ struct NavSnapshot {
 };
 
 struct ThreadSnapshot {
+    ae::core::MeterRate meter;
     bool                       active         = false;
     std::string                sceneId;
     std::string                sceneName;
@@ -212,6 +256,7 @@ public:
     static constexpr float kRadToDeg = 180.0f / kPi;
 
     bool isActive() const { return active_; }
+    bool waitingForChoice() const { return waitingForChoice_; }
     const SceneNode* currentNode() const { return currentNode_; }
     // Logical destination node for UI navigation options: during a transition or multi-hop route,
     // immediately expose the destination node's navigations so the menu never goes blank for 1-3s.
@@ -233,7 +278,36 @@ public:
     const FurnitureSpot& furniture() const { return furniture_; }
     Vector3 anchorPos() const { return anchorPos_; }
     float anchorHeadingRad() const { return anchorHeadingRad_; }
+    void setAutoSpeedControl(bool enabled) {
+        if (autoSpeedControl_!=enabled) rhythm_.remaining=ae::game::SceneRhythm::interval;
+        autoSpeedControl_=enabled;
+    }
+    bool adaptiveRate() const { return autoMode_ && autoSpeedControl_ && !rhythm_.manual; }
+    bool manualRate() const { return rhythm_.manual; }
+    void setVisualRate(float rate) {
+        if (std::isfinite(rate)) visualRate_=std::clamp(rate,.1f,1.f);
+    }
     bool isAutoMode() const { return autoMode_; }
+    void setSceneEffects(float seconds,float recovery,bool foley,bool clean,bool edging,bool afterglow) {
+        if (!std::isfinite(seconds) || !std::isfinite(recovery)) return;
+        climaxDurationSec_=std::clamp(seconds,1.f,20.f);
+        postOrgasmExcitement_=std::clamp(recovery,0.f,80.f);
+        enableStrokeFoley_=foley;
+        noDirt_=clean;
+        edging_=edging;
+        afterglow_=afterglow;
+        if (!afterglow_) for (auto& a:actors_) a.expression.recoveryLeft=0.f;
+    }
+    void playlistControl(bool enabled) {
+        if (enabled && autoMode_) toggleAutoMode();
+        playingList_=enabled;
+    }
+    double playlistFraction(float dtSec) const {
+        if (!active_ || waitingForChoice_ || !currentNode_ || currentNode_->isTransition || !nodeQueue_.empty()) return 0.;
+        float longest=.15f;
+        for (const auto& a:actors_) longest=std::max(longest,a.clipDuration);
+        return double(std::clamp(dtSec,0.f,.25f))*currentPlaybackSpeed()*visualRate_/longest;
+    }
     AutoModeStage autoStage() const { return autoStage_; }
     int speedIndex() const { return speedIdx_; }
     int speedCount() const { return currentNode_ ? std::max(1, static_cast<int>(currentNode_->speeds.size())) : 1; }
@@ -293,6 +367,9 @@ public:
         autoModePulloutThreshold_    = std::clamp(cfg.autoModePulloutThreshold, 50.0f, 98.0f);
         moanIntervalScale_           = std::clamp(cfg.moanIntervalScale, 0.3f, 3.0f);
         enableStrokeFoley_           = cfg.enableStrokeFoley;
+        visualRate_=1.f;
+        edging_=false;
+        afterglow_=true;
     }
 
     bool start(const std::vector<Ped>& peds,
@@ -376,12 +453,14 @@ public:
             lockPedForScene(a.ped);
         }
 
+        meter_={};
+        playingList_=false;
         active_              = true;
         resetRolePermutations();
         autoMode_            = false;
         autoStage_           = AutoModeStage::None;
         autoStageTimer_      = 0.0f;
-        autoNavTimer_        = 0.0f;
+        confirmedCycles_     = 0.;
         strokeFoleyAccum_    = 0.0f;
         peakAnnCooldown_     = 0.0f;
         facialAccum_         = 0.0f;
@@ -453,6 +532,9 @@ public:
 
     // A different save owns the world. Drop script references without touching entities.
     void abandon() {
+        groupPlacement_={};
+        waitingForChoice_=false;
+        meter_={};
         active_             = false;
         currentNode_        = nullptr;
         rolePermIndex_      = 0;
@@ -471,7 +553,7 @@ public:
     }
 
     // Must be called every script fiber tick while active.
-    void tick(float dtSec) {
+    void tick(float dtSec, bool returningGesture = false, bool photoPaused = false) {
         if (!active_ || !currentNode_ || !graph_) return;
         dtSec = std::clamp(dtSec, 0.0f, 0.25f);
         if (dtSec <= 0.0f) return;
@@ -484,6 +566,14 @@ public:
             }
         }
 
+        // An external gesture is still bound during the return. Do not
+        // reissue a pose, move the pair or run another loop on this ticket.
+        if (returningGesture) return;
+        if (photoPaused) {
+            applyAllActorTransforms();
+            holdAllActorBodySizes();
+            return;
+        }
         // 1b. One-shot Auto Ground-Floor Lift (measured once after all transitions + pose crossfade settle, then locked!)
         updateAutoFloorLift(dtSec);
 
@@ -504,8 +594,12 @@ public:
             washActorsDirt("periodic");
         }
 
+        // Waiting keeps actor validation and positioning live. A placeholder
+        // cannot earn stimulation, play annotations or progress a program.
+        if (waitingForChoice_) return;
+
         // 3. Advance scene & per-actor animation phase + fire timed annotations
-        const float playSpeed = currentPlaybackSpeed();
+        const float playSpeed = currentPlaybackSpeed()*visualRate_;
         const float prevPhase = phaseSec_;
         phaseSec_ += dtSec * playSpeed;
 
@@ -513,7 +607,7 @@ public:
 
         for (int i = 0; i < static_cast<int>(actors_.size()); ++i) {
             ThreadActorState& a = actors_[static_cast<size_t>(i)];
-            const float actorPrev = a.animPhaseSec;
+            float actorPrev = a.animPhaseSec;
             float actorNext = actorPrev + dtSec * playSpeed;
             const float dur = std::max(0.1f, a.clipDuration);
 
@@ -521,11 +615,9 @@ public:
                 while (actorNext >= dur) {
                     processClipAnnotations(i, a.animStem, actorPrev, dur);
                     actorNext -= dur;
-                    processClipAnnotations(i, a.animStem, -0.0001f, actorNext);
+                    actorPrev=-0.0001f; // the new loop includes the annotation at zero
                 }
-                if (actorNext >= actorPrev) {
-                    processClipAnnotations(i, a.animStem, actorPrev, actorNext);
-                }
+                processClipAnnotations(i, a.animStem, actorPrev, actorNext);
             } else {
                 const float clampedNext = std::min(actorNext, dur);
                 processClipAnnotations(i, a.animStem, actorPrev, clampedNext);
@@ -556,37 +648,39 @@ public:
         // 7. Facial Expression & Eye Look updates (20 Hz)
         facialAccum_ += dtSec;
         if (facialAccum_ >= 0.05f) {
+            const float elapsed = facialAccum_;
             facialAccum_ = 0.0f;
-            pushFacialUpdates();
+            pushFacialUpdates(elapsed);
         }
 
-        // 8. AutoMode AI director
-        if (autoMode_) {
-            updateAutoMode(dtSec);
-        }
-
+        // The script advances the program only after confirming the pose
+        // on every slot. A simulation tick alone is not proof of playback.
         publishSnapshot();
     }
 
-    bool changeNode(const SceneNode* node) {
+    bool changeNode(const SceneNode* node,bool wait=false) {
         if (!active_ || !node || !node->hasAnimation) return false;
         if (node->actorCount() != static_cast<int>(actors_.size())) return false;
-        if (!canFinishTransition(node,false) || !enterNode(node,true)) return false;
+        if ((wait && node->isTransition) || !canFinishTransition(node,false) ||
+            !enterNode(node,true,nullptr,wait)) return false;
         nodeQueue_.clear();
         publishSnapshot();
         return true;
     }
 
-    bool navigateTo(const SceneNode* dest) {
+    bool navigateTo(const SceneNode* dest,const GraphTable::Available& explicitCheck={},bool wait=false) {
         if (!active_ || !graph_ || !dest || !dest->hasAnimation) return false;
         if (dest->actorCount() != static_cast<int>(actors_.size())) return false;
         const auto* source = cb_.canEnter ? navigationSourceNode() : currentNode_;
-        if (source && dest->id == source->id) return true;
+        if (source && dest->id == source->id && !wait && !waitingForChoice_) return true;
 
         auto route = graph_->findRoute(source, dest);
-        if (cb_.canEnter) {
-            if (dest->isTransition || !cb_.canEnter(dest,dest->defaultSpeed,false)) return false;
-            auto valid=[&](const SceneNode* n) { return n && cb_.canEnter(n,n->defaultSpeed,false); };
+        if (cb_.canEnter || explicitCheck) {
+            auto valid=[&](const SceneNode* n) {
+                return n && (!explicitCheck || explicitCheck(n)) &&
+                    (!cb_.canEnter || cb_.canEnter(n,n->defaultSpeed,false));
+            };
+            if (dest->isTransition || !valid(dest)) return false;
             auto bad=std::find_if_not(route.begin(),route.end(),valid);
             if (bad!=route.end()) {
                 // A different edge may reach this ID on the current support.
@@ -594,17 +688,16 @@ public:
                 // Load clips only on the chosen path. Never jump over a refused path.
                 const auto* refused=*bad;
                 route=graph_->findRoute(source,dest,GraphTable::routeDepth,[&](const SceneNode* n) {
-                    return n!=refused && (!cb_.canList || cb_.canList(n));
+                    return n!=refused && (!cb_.canList || cb_.canList(n)) &&
+                           (!explicitCheck || explicitCheck(n));
                 });
                 if (route.empty() || !std::all_of(route.begin(),route.end(),valid)) return false;
             }
         }
+        // Never bypass a refused step. Once the entire route is eligible,
+        // a pose selection or a change in place needs no intermediate action.
+        if (wait || route.empty() || sameFormation(dest)) return changeNode(dest,wait);
         nodeQueue_.clear();
-        if (route.empty()) {
-            enterNode(dest, true);
-            publishSnapshot();
-            return true;
-        }
         for (const SceneNode* step : route) {
             if (step && step->hasAnimation) nodeQueue_.push_back(step);
         }
@@ -622,19 +715,24 @@ public:
         return navigateOptionFrom(currentNode_, navIdx);
     }
 
-    bool navigateOptionFrom(const SceneNode* src, size_t navIdx) {
+    bool navigateOptionFrom(const SceneNode* src, size_t navIdx,const GraphTable::Available& explicitCheck={},
+                            bool keepTransition=false) {
         if (!active_ || !src || !graph_) return false;
         if (navIdx >= src->navigations.size()) return false;
 
         const NavOption& opt = src->navigations[navIdx];
-        if (cb_.canEnter) {
-            const auto* dst=graph_->findNode(opt.destination);
-            if (!dst || dst->isTransition || !cb_.canEnter(dst,dst->defaultSpeed,false)) return false;
+        const auto* dst=graph_->findNode(opt.destination);
+        if (cb_.canEnter || explicitCheck) {
+            const auto valid=[&](const SceneNode* n) {
+                return n && (!explicitCheck || explicitCheck(n)) &&
+                       (!cb_.canEnter || cb_.canEnter(n,n->defaultSpeed,false));
+            };
+            if (!valid(dst) || dst->isTransition) return false;
             for (auto& id:opt.routeNodes) {
-                auto* n=graph_->findNode(id);
-                if (!n || !cb_.canEnter(n,n->defaultSpeed,false)) return false;
+                if (!valid(graph_->findNode(id))) return false;
             }
         }
+        if (!keepTransition && src==currentNode_ && sameFormation(dst)) return changeNode(dst);
         nodeQueue_.clear();
         for (const std::string& nid : opt.routeNodes) {
             if (const SceneNode* step = graph_->findNode(nid)) {
@@ -642,9 +740,7 @@ public:
             }
         }
         if (nodeQueue_.empty()) {
-            if (const SceneNode* dst = graph_->findNode(opt.destination)) {
-                if (dst->hasAnimation) nodeQueue_.push_back(dst);
-            }
+            if (dst && dst->hasAnimation) nodeQueue_.push_back(dst);
         }
         if (nodeQueue_.empty()) return false;
 
@@ -656,13 +752,13 @@ public:
     }
 
     void setSpeed(int idx) {
-        if (!active_ || !currentNode_ || currentNode_->speeds.empty()) return;
-        const int clamped = std::clamp(idx, 0, static_cast<int>(currentNode_->speeds.size()) - 1);
-        if (clamped == speedIdx_) return;
-        if (cb_.canEnter && !cb_.canEnter(currentNode_,clamped,false)) return;
-        speedIdx_ = clamped;
-        startAnimationsForCurrentSpeed(true);
+        setSpeedInternal(idx,true);
+    }
+
+    bool adjustMeter(int direction) {
+        if (!active_ || !meter_.adjust(direction)) return false;
         publishSnapshot();
+        return true;
     }
 
     void speedUp() {
@@ -675,15 +771,68 @@ public:
         setSpeed(speedIdx_ - 1);
     }
 
+    uint64_t visit() const { return visit_; }
+    bool programBlocked() const { return programBlocked_; }
+    void blockProgram() {
+        programBlocked_=true;
+        if (autoMode_) toggleAutoMode();
+    }
+
+    // Only confirmed playback contributes. A series owns at least a full
+    // cycle of each part before automatic timing can replace the set.
+    enum class Cue { wait, part, requested, automatic, pullout };
+    Cue confirmedPlayback(float dt,bool intro,bool requested) {
+        if (!active_ || waitingForChoice_ || !currentNode_ || currentNode_->isTransition || !nodeQueue_.empty() ||
+            playingList_ || programBlocked_ || !std::isfinite(dt) || dt<=0.f) return Cue::wait;
+        if (!autoMode_ && !requested) return Cue::wait;
+        dt=std::min(dt,.25f);
+        confirmedCycles_+=playlistFraction(dt);
+        if (autoMode_) autoStageTimer_+=dt;
+        const bool adaptive=autoMode_ && autoSpeedControl_ && !rhythm_.manual &&
+            currentNode_->speeds.size()>1 && !meter_.paused() &&
+            std::none_of(actors_.begin(),actors_.end(),[](const auto& a){return a.isClimaxing;});
+        if (adaptive) rhythm_.confirmed(dt);
+        if (confirmedCycles_+1e-9<1.) return Cue::wait;
+        if (autoMode_ && !currentNode_->seqNext.empty()) return Cue::part;
+        if (requested) return Cue::requested;
+        if (!autoMode_) return Cue::wait;
+
+        float peak=0.f,avg=0.f;
+        for (const auto& a:actors_) {
+            peak=std::max(peak,a.excitement);
+            avg+=a.excitement;
+        }
+        if (!actors_.empty()) avg/=static_cast<float>(actors_.size());
+        autoStage_=intro?AutoModeStage::Foreplay:AutoModeStage::Main;
+        if (intro) {
+            if (autoStageTimer_>=autoModeForeplayDurationSec_ ||
+                (autoStageTimer_>=4.f && avg>=autoModeForeplayThreshold_)) return Cue::automatic;
+        } else if (autoStageTimer_>=autoModeAnimDurationSec_) {
+            if (autoModePullout_ && peak>=autoModePulloutThreshold_) {
+                autoStage_=AutoModeStage::Pullout;
+                if (peak>=std::min(98.f,std::max(autoModePulloutThreshold_+4.f,95.f)))
+                    return Cue::pullout;
+            }
+            return Cue::automatic;
+        }
+        // A rate restarts both tracks. Never preempt an owed part or a requested change.
+        if (adaptive) {
+            const int next=rhythm_.next(peak,currentNode_->defaultSpeed,speedCount(),speedIdx_);
+            if (next!=speedIdx_) setSpeedInternal(next,false);
+        }
+        return Cue::wait;
+    }
+
     void toggleAutoMode() {
         if (!active_) return;
         autoMode_ = !autoMode_;
+        confirmedCycles_=0.; // A manual loop never pays for a later auto step.
         if (autoMode_) {
             autoStage_      = (currentNode_ && graph_ && graph_->isNodeSexual(*currentNode_))
                                   ? AutoModeStage::Main
                                   : AutoModeStage::Foreplay;
             autoStageTimer_ = 0.0f;
-            autoNavTimer_   = 4.0f;
+            programBlocked_ = false;
             if (cb_.onNotify) cb_.onNotify(i18n::tr(i18n::Str::MsgThreadAutoOn));
         } else {
             autoStage_ = AutoModeStage::None;
@@ -693,7 +842,7 @@ public:
     }
 
     bool triggerPullout() {
-        if (!active_ || !currentNode_ || !graph_) return false;
+        if (!active_ || waitingForChoice_ || !currentNode_ || !graph_) return false;
 
         // 1. Explicit autoTransition "pullout"
         auto it = currentNode_->autoTransitions.find("pullout");
@@ -728,18 +877,18 @@ public:
     }
 
     void triggerClimax(int actorIdx) {
-        if (!active_ || actorIdx < 0 || actorIdx >= static_cast<int>(actors_.size())) return;
+        if (!active_ || waitingForChoice_ || actorIdx < 0 || actorIdx >= static_cast<int>(actors_.size())) return;
         ThreadActorState& a = actors_[static_cast<size_t>(actorIdx)];
         if (a.isClimaxing) return;
 
         a.isClimaxing  = true;
         a.climaxTimer  = climaxDurationSec_;
+        a.expression.start();
         a.excitement   = 100.0f;
         a.climaxCount += 1;
+        if (cb_.onEffectPeak) cb_.onEffectPeak(actorIdx);
 
-        if (cb_.onPlaySound) {
-            cb_.onPlaySound("climax", nat::getEntityCoords(a.ped), a.isFemale);
-        }
+        emitSound("climax",&a);
         if (cb_.onNotify) {
             char msgBuf[128];
             std::snprintf(msgBuf, sizeof(msgBuf), i18n::tr(i18n::Str::MsgThreadClimaxFmt), a.name.c_str());
@@ -747,7 +896,8 @@ public:
         }
 
         // Trigger climax auto-transition if enabled and current scene defines one for this actor
-        if (useAutoClimaxAnims_ && currentNode_ && graph_ && !currentNode_->isTransition) {
+        if (!playingList_ && useAutoClimaxAnims_ && currentNode_ && graph_ &&
+            !currentNode_->isTransition && !currentNode_->seqPos && !autoMode_ && nodeQueue_.empty()) {
             std::string climaxTarget;
             if (actorIdx < static_cast<int>(currentNode_->actors.size())) {
                 const auto& aat = currentNode_->actors[static_cast<size_t>(actorIdx)].autoTransitions;
@@ -770,8 +920,9 @@ public:
         publishSnapshot();
     }
 
-    bool swapActors(int delta = +1) {
+    bool swapActors(int delta = +1,bool wait=false) {
         if (!active_ || actors_.size() < 2) return false;
+        if (wait && (!currentNode_ || currentNode_->isTransition || !nodeQueue_.empty())) return false;
         if (cb_.canEnter) {
             if (!cb_.canEnter(currentNode_,speedIdx_,true)) return false;
             for (auto* pending:nodeQueue_) {
@@ -796,6 +947,7 @@ public:
                 rolePermIndex_ = std::max(0, rolePermTotal_ - 1);
             }
         }
+        clearReservedPlacement();
         holdAutoFloorLift();
         for (ThreadActorState& a : actors_) {
             a.hasSceneTransform = false;
@@ -803,6 +955,7 @@ public:
         }
         rebuildComboKey();
         if (currentNode_) {
+            if (wait) awaitChoice();
             recomputeActorRolesFromNode();
             startAnimationsForCurrentSpeed(true);
             recomputeActorScales(true);
@@ -815,32 +968,15 @@ public:
         return true;
     }
 
-    bool changeSupport(const FurnitureSpot& spot,const SceneNode* dest) {
-        if (!active_ || !spot.valid || !dest || !cb_.canEnter || dest->isTransition ||
+    bool changeSupport(const FurnitureSpot& spot,const SceneNode* dest,
+                       const GraphTable::Available& explicitCheck={}) {
+        if (!active_ || !spot.valid || !dest || (!cb_.canEnter && !explicitCheck) ||
+            !dest->hasAnimation || dest->actorCount()!=actorCount() || dest->isTransition ||
+            (explicitCheck && !explicitCheck(dest)) ||
             !strutil::furnitureMatches(dest->furnitureType,spot.type) ||
-            !enterNode(dest,true,&spot)) return false;
+            !enterNode(dest,true,&spot,true)) return false;
         publishSnapshot();
         return currentNode_==dest;
-    }
-
-    void setFurniture(const FurnitureSpot& spot) {
-        if (!active_ || !spot.valid) return;
-        furniture_        = spot;
-        anchorPos_        = {spot.pos.x, spot.pos.y, spot.surfaceZ};
-        anchorHeadingRad_ = spot.headingRad;
-
-        if (graph_ && currentNode_ &&
-            !strutil::furnitureMatches(currentNode_->furnitureType, furniture_.type)) {
-            if (const SceneNode* compatible = graph_->getRandomStartNode(actorCount(), furniture_.type)) {
-                changeNode(compatible);
-                return;
-            }
-        }
-        recomputeActorScales(false);
-        applyAllActorTransforms();
-        holdAllActorBodySizes();
-        publishHairFloors();
-        publishSnapshot();
     }
 
     void configureActorMeta(int slot, bool spawnedByOStim, std::vector<SavedCharacterExpr> exprs,
@@ -854,6 +990,58 @@ public:
             cb_.onReapplyExprs(a.ped, a.savedExprs);
         }
         publishSnapshot();
+    }
+
+    // The Studio overlay is independent of the persistent AlignmentDB.
+    void reapplyStudioFace() { if (active_) pushFacialUpdates(.05f); }
+
+    ae::game::placement::State placement() const {
+        ae::game::placement::State view;
+        view.put(0,groupPlacement_);
+        for (size_t i=0;i<actors_.size();++i) {
+            const auto& a=actors_[i];
+            view.put(i+1,a.placement,a.hasOrigBodySize && cb_.onWriteBodySize,
+                     !a.isFemale && cb_.onSetSosBend);
+        }
+        return view;
+    }
+
+    bool adjustPlacement(int target,ae::game::placement::Axis axis,int direction,int step,
+                         const std::function<bool(Ped,Vector3)>& allowed={}) {
+        using Axis=ae::game::placement::Axis;
+        if (!active_ || !currentNode_ || !align_ || currentNode_->isTransition || !nodeQueue_.empty() ||
+            !furniture_.valid || actors_.empty() || target<0 || target>actorCount() || target>16 ||
+            (cb_.canRestore && !allowed)) return false;
+        for (const auto& a:actors_) {
+            if (!safety::isAdultLivingHumanPed(a.ped) || (cb_.canRestore && !cb_.canRestore(a.ped)))
+                return false;
+        }
+        auto* actor=target ? &actors_[size_t(target-1)] : nullptr;
+        auto& current=actor ? actor->placement : groupPlacement_;
+        auto next=current;
+        if (!next.adjust(axis,direction,step,actor && actor->hasOrigBodySize && cb_.onWriteBodySize,
+                         actor && !actor->isFemale && cb_.onSetSosBend)) return false;
+        if (axis==Axis::Save || current.target==next.target) {
+            current=next;
+            return true;
+        }
+        // Validate the complete projection before writing any member of the group.
+        for (int i=0;i<actorCount();++i) {
+            const auto& a=actors_[size_t(i)];
+            const auto predicted=projectActor(i,actor?groupPlacement_.target:next.target,
+                                                actor==&a?next.target:a.placement.target);
+            if (!std::isfinite(predicted.x+predicted.y+predicted.z+predicted.heading) ||
+                (allowed && !allowed(a.ped,{predicted.x,predicted.y,predicted.z}))) return false;
+        }
+        const auto before=current.target;
+        current=next;
+        if (before.scale!=current.target.scale) recomputeActorScales(false);
+        if (actor && before.bend!=current.target.bend) pushActorSosBend(target-1);
+        if (actor) applyActorTransform(target-1);
+        else applyAllActorTransforms();
+        publishHairFloors();
+        publishSnapshot();
+        return true;
     }
 
     void applyAlignment(int actorIdx, const ActorAlign& a) {
@@ -877,6 +1065,21 @@ public:
             base += actors_[static_cast<size_t>(actorIdx)].sosOffset;
         }
         return base;
+    }
+
+    // Synchronize the selected participant after a verified wardrobe change.
+    // No callbacks here. The script has already applied and read back the outfit.
+    bool setEnsembleState(Ped who, uint32_t mask, bool bare) {
+        if (!active_) return false;
+        for (auto& actor : actors_) {
+            if (!(actor.ped == who)) continue;
+            actor.undressed = bare;
+            actor.strippedMask = bare ? 0xFFFFFFFFu : mask;
+            actor.hasAppliedPos = false;
+            publishSnapshot();
+            return true;
+        }
+        return false;
     }
 
     void toggleAllUndress() {
@@ -1079,7 +1282,7 @@ public:
         resetRolePermutations();
         nodeQueue_.clear();
         rebuildComboKey();
-        enterNode(nextNode, true);
+        enterNode(nextNode,true,nullptr,true);
         publishSnapshot();
         return true;
     }
@@ -1114,7 +1317,7 @@ public:
         resetRolePermutations();
         nodeQueue_.clear();
         rebuildComboKey();
-        enterNode(nextNode, true);
+        enterNode(nextNode,true,nullptr,true);
         publishSnapshot();
         return true;
     }
@@ -1148,6 +1351,8 @@ public:
 
 private:
     bool                          active_           = false;
+    bool                          waitingForChoice_ = false;
+    bool                          playingList_      = false;
     GraphTable*                   graph_            = nullptr;
     AlignmentDB*                  align_            = nullptr;
     ThreadCallbacks               cb_{};
@@ -1159,10 +1364,20 @@ private:
     FurnitureSpot                 furniture_{};
     Vector3                       anchorPos_{};
     float                         anchorHeadingRad_ = 0.0f;
+    ae::game::placement::Entry    groupPlacement_{};
+
+    void clearReservedPlacement() {
+        if (!cb_.canRestore) return;
+        // A different support, pose or role needs a fresh room check.
+        // Explicitly saved adjustments stay available for a guarded recall.
+        groupPlacement_.target={};
+        for (auto& actor:actors_) actor.placement.target={};
+    }
 
     const SceneNode*              currentNode_      = nullptr;
     std::deque<const SceneNode*>  nodeQueue_;
     int                           speedIdx_         = 0;
+    ae::game::SceneRhythm         rhythm_{};
     float                         phaseSec_         = 0.0f;
     float                         sceneDurationSec_ = 2.0f;
     std::string                   activeSoundKind_  = "none";
@@ -1185,6 +1400,7 @@ private:
     bool                          rememberAppearance_          = false;
     FemaleAppearance              defaultFemale_{};
     MaleAppearance                defaultMale_{};
+    ae::core::MeterRate           meter_;
     float                         maleExcitementMult_          = 1.0f;
     float                         femaleExcitementMult_        = 1.0f;
     float                         excitementDecayRate_         = 0.35f;
@@ -1201,9 +1417,13 @@ private:
     float                         autoModePulloutThreshold_    = 88.0f;
     float                         moanIntervalScale_           = 1.0f;
     bool                          enableStrokeFoley_           = true;
+    float                         visualRate_{1.f};
+    bool                          edging_{},afterglow_{true};
     AutoModeStage                 autoStage_                   = AutoModeStage::None;
     float                         autoStageTimer_   = 0.0f;
-    float                         autoNavTimer_     = 0.0f;
+    double                        confirmedCycles_  = 0.;
+    uint64_t                      visit_            = 0;
+    bool                          programBlocked_   = false;
 
     float                         strokeFoleyAccum_ = 0.0f;
     float                         peakAnnCooldown_  = 0.0f;
@@ -1396,7 +1616,8 @@ private:
                                     ? align_->get(comboKey_, currentNode_->id, slot).sosBendOffset
                                     : 0;
         const int annOffset = actors_[static_cast<size_t>(slot)].sosOffset;
-        return std::clamp(sceneSosBend + alignOffset + annOffset, -10, 9);
+        return std::clamp(sceneSosBend + alignOffset + annOffset +
+                          actors_[size_t(slot)].placement.target.bend, -10, 9);
     }
 
     void pushActorSosBend(int slot) {
@@ -1452,6 +1673,7 @@ private:
                     sAlign[i] = std::clamp(alS, 0.80f, 1.25f);
                 }
             }
+            sAlign[i]=std::clamp(sAlign[i]*(a.placement.target.scale*.01f),.75f,1.25f);
         }
 
         float sceneScale = 0.96f;
@@ -1526,25 +1748,34 @@ private:
         }
     }
 
-    void applyActorTransform(int slot) {
-        if (!currentNode_ || !align_ || slot < 0 || slot >= static_cast<int>(actors_.size())) return;
-        ThreadActorState& a = actors_[static_cast<size_t>(slot)];
-        const ActorAlign al = align_->get(comboKey_, currentNode_->id, slot);
+    struct ProjectedPlacement {
+        float x,y,z,heading,sceneX,sceneY,sceneZ,yaw,originZ,rootZ;
+    };
+    ProjectedPlacement projectActor(int slot,const ae::game::placement::Offset& group,
+                                   const ae::game::placement::Offset& individual) const {
+        const auto& a=actors_[static_cast<size_t>(slot)];
+        auto al=align_->get(comboKey_, currentNode_->id, slot);
+        // Studio right/forward are positive in the entity basis. The legacy
+        // animation basis below reverses both horizontal axes.
+        al.x-=individual.x*.01f;
+        al.y-=individual.y*.01f;
+        al.z+=individual.z*.01f;
+        al.rotDeg+=individual.rotation;
 
         // Anchor basis in GTA world coordinates: forward = (-sin(h), cos(h)), right = (cos(h), sin(h))
         // Negate scene offset X/Y because GTA VI crSkeleton has qBasis = R_z(180 deg) (Right=-X_ent, Fwd=-Y_ent).
         const float aSin = std::sin(anchorHeadingRad_);
         const float aCos = std::cos(anchorHeadingRad_);
-        const float offEntX = -currentNode_->offset.x;
-        const float offEntY = -currentNode_->offset.y;
+        const float offEntX = -currentNode_->offset.x + group.x*.01f;
+        const float offEntY = -currentNode_->offset.y + group.y*.01f;
         const Vector3 sceneOrigin{
             anchorPos_.x + aCos * offEntX - aSin * offEntY,
             anchorPos_.y + aSin * offEntX + aCos * offEntY,
-            anchorPos_.z + currentNode_->offset.z
+            anchorPos_.z + currentNode_->offset.z + group.z*.01f
         };
 
         // Skyrim offset.rot is clockwise while GTA VI heading is counter-clockwise
-        const float sceneRad = anchorHeadingRad_ - currentNode_->offset.rot * kDegToRad;
+        const float sceneRad = anchorHeadingRad_ + (group.rotation-currentNode_->offset.rot)*kDegToRad;
         const float sSin     = std::sin(sceneRad);
         const float sCos     = std::cos(sceneRad);
 
@@ -1574,14 +1805,22 @@ private:
         const float desiredCenterZ = hasRoot
             ? (sceneOrigin.z + autoFloorLiftZ_ + targetChar[2] + actorOffZ + al.z - rootBindT[2])
             : (sceneOrigin.z + autoFloorLiftZ_ + a.originZOffset + actorOffZ + al.z);
-        const float cmdZ = desiredCenterZ - a.coordsZShift;
-
         // SET_ENTITY_HEADING takes RADIANS on GTA VI 1.0.2.1.
         const float sceneOffX        = actorOffX + al.x;
         const float sceneOffY        = actorOffY + al.y;
         const float sceneOffZ        = actorOffZ + al.z;
         const float sceneYawRad      = -actorOffRot * kDegToRad + al.rotDeg * kDegToRad;
         const float targetHeadingRad = sceneRad + sceneYawRad;
+        return {targetX,targetY,desiredCenterZ,targetHeadingRad,sceneOffX,sceneOffY,sceneOffZ,
+                sceneYawRad,sceneOrigin.z,hasRoot?targetChar[2]:-1.f};
+    }
+
+    void applyActorTransform(int slot) {
+        if (!currentNode_ || !align_ || slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+        ThreadActorState& a=actors_[static_cast<size_t>(slot)];
+        const auto [targetX,targetY,desiredCenterZ,targetHeadingRad,sceneOffX,sceneOffY,
+                    sceneOffZ,sceneYawRad,originZ,rootZ]=projectActor(slot,groupPlacement_.target,a.placement.target);
+        const float cmdZ=desiredCenterZ-a.coordsZShift;
 
         if (cb_.onSetActorSceneTransform &&
             (!a.hasSceneTransform ||
@@ -1660,7 +1899,7 @@ private:
                     char logBuf[256];
                     std::snprintf(logBuf, sizeof(logBuf),
                                   "[Adult Enterprise] Actor[%d] Z-cal: surfZ=%.3f rootZ=%.3f shift=%.3f desired=%.3f final=%.3f hdg=%.3f",
-                                  slot, sceneOrigin.z, hasRoot ? targetChar[2] : -1.0f, a.coordsZShift,
+                                  slot, originZ, rootZ, a.coordsZShift,
                                   desiredCenterZ, finalPos.z, targetHeadingRad);
                     logLine(logBuf);
                 }
@@ -1846,35 +2085,36 @@ private:
             a.isIdlePose      = false;
             a.penisTargetMode = 0;
             a.penisTargetSlot = -1;
+            a.partnerSlot = -1;
+            a.restoreLook(nullptr);
             a.roleExpr.clear();
             a.actionExpr.clear();
 
-            if (currentNode_ && i < static_cast<int>(currentNode_->actors.size())) {
+            if (waitingForChoice_) {
+                a.isIdlePose=true;
+            } else if (currentNode_ && i < static_cast<int>(currentNode_->actors.size())) {
                 const SceneActorDef& ad = currentNode_->actors[static_cast<size_t>(i)];
                 a.roleMoan    = ad.moan;
                 a.roleTalk    = ad.talk;
                 a.roleMuffled = ad.muffled;
                 a.roleExpr    = ad.expressionOverride;
-                a.lookPitch   = std::clamp((ad.lookUp - ad.lookDown) / 90.0f, -1.0f, 1.0f);
-                a.lookYaw     = std::clamp((ad.lookLeft - ad.lookRight) / 90.0f, -1.0f, 1.0f);
+                a.restoreLook(&ad);
             }
         }
 
-        if (!currentNode_ || !graph_) return;
+        if (waitingForChoice_ || !currentNode_ || !graph_) return;
 
         std::vector<uint32_t> pendingStripMask(actors_.size(), 0u);
         std::vector<bool>     pendingFullStrip(actors_.size(), false);
         std::vector<bool>     hasActionMax(actors_.size(), false);
 
-        auto applyRole = [&](int slot, const ActionRoleDef& role) {
-            if (slot < 0 || slot >= static_cast<int>(actors_.size())) return;
+        auto applyRole = [&](int slot, const ActionRoleDef& role, float& strength) {
             ThreadActorState& a = actors_[static_cast<size_t>(slot)];
-            a.baseExcInc += std::max(0.0f, role.stimulation);
-            if (!hasActionMax[static_cast<size_t>(slot)]) {
-                a.maxExcitement = role.maxStimulation;
-                hasActionMax[static_cast<size_t>(slot)] = true;
-            } else {
-                a.maxExcitement = std::max(a.maxExcitement, role.maxStimulation);
+            if (role.stimulation>0.f) {
+                strength=std::max(strength,role.stimulation);
+                a.maxExcitement=hasActionMax[slot] ? std::max(a.maxExcitement,role.maxStimulation)
+                                                   : role.maxStimulation;
+                hasActionMax[slot]=true;
             }
             if (role.moan)    a.roleMoan    = true;
             if (role.talk)    a.roleTalk    = true;
@@ -1889,10 +2129,22 @@ private:
         for (const SceneActionRef& ref : currentNode_->actions) {
             const ActionDef* ad = graph_->findAction(ref.type);
             if (!ad) continue;
-            applyRole(ref.actor, ad->actor);
-            if (ref.target != ref.actor) applyRole(ref.target, ad->target);
-            if (ref.performer >= 0 && ref.performer != ref.actor && ref.performer != ref.target) {
-                applyRole(ref.performer, ad->performer);
+            const int count = static_cast<int>(actors_.size());
+            if (ref.actor >= 0 && ref.actor < count && ref.target >= 0 &&
+                ref.target < count && ref.target != ref.actor) {
+                auto& left = actors_[static_cast<size_t>(ref.actor)];
+                auto& right = actors_[static_cast<size_t>(ref.target)];
+                if (left.partnerSlot < 0) left.partnerSlot = ref.target;
+                if (right.partnerSlot < 0) right.partnerSlot = ref.actor;
+            }
+            // A self-action can define its effects on the target. Combine flags
+            // and clothing but count a given action only once for this actor.
+            for (int slot=0;slot<count;++slot) {
+                float strength=0.f;
+                if (ref.actor==slot) applyRole(slot,ad->actor,strength);
+                if (ref.target==slot) applyRole(slot,ad->target,strength);
+                if (!ref.performerFromActor && ref.performer==slot) applyRole(slot,ad->performer,strength);
+                actors_[slot].baseExcInc+=strength;
             }
             if (activeSoundKind_ == "none" && ad->soundKind != "none") {
                 activeSoundKind_ = ad->soundKind;
@@ -2106,10 +2358,25 @@ private:
         }
     }
 
+    void setSpeedInternal(int idx,bool manual) {
+        if (!active_ || waitingForChoice_ || !currentNode_ || currentNode_->speeds.empty()) return;
+        const int clamped=std::clamp(idx,0,speedCount()-1);
+        if (clamped!=speedIdx_ && cb_.canEnter && !cb_.canEnter(currentNode_,clamped,false)) return;
+        if (manual) rhythm_.manual=true;
+        if (clamped==speedIdx_) return;
+        speedIdx_=clamped;
+        startAnimationsForCurrentSpeed(true);
+        publishSnapshot();
+    }
+
     void startAnimationsForCurrentSpeed(bool crossfade) {
         if (!currentNode_ || !graph_) return;
+        confirmedCycles_=0.; // A restarted rate or a new role needs its own full cycle.
 
-        const float playSpeed = currentPlaybackSpeed();
+        // A real idle can breathe. A surrogate only supplies a still pose.
+        const bool rest=currentNode_->isIdle() && currentNode_->actions.empty() &&
+                        !currentNode_->incompleteActions && !currentNode_->noRandomSelection;
+        const float playSpeed = waitingForChoice_ && !rest ? 0.f : currentPlaybackSpeed();
         const bool  loopNode  = !currentNode_->isTransition;
         float       maxDur    = currentNode_->lengthSec;
 
@@ -2149,9 +2416,31 @@ private:
         return node!=nullptr;
     }
 
-    bool enterNode(const SceneNode* node, bool crossfade, const FurnitureSpot* support=nullptr) {
+    bool sameFormation(const SceneNode* dest) const {
+        if (!currentNode_ || !dest || currentNode_->isTransition || dest->isTransition ||
+            !nodeQueue_.empty() || currentNode_->actorCount()!=dest->actorCount() ||
+            !strutil::furnitureMatches(currentNode_->furnitureType,furniture_.type) ||
+            !strutil::furnitureMatches(dest->furnitureType,furniture_.type)) return false;
+        for (size_t i=0;i<dest->actors.size();++i) {
+            const auto from=ae::pose::read(currentNode_->actors[i].tags);
+            const auto to=ae::pose::read(dest->actors[i].tags);
+            if (from.base==ae::pose::Base::unknown || !ae::pose::matches(from,to)) return false;
+        }
+        return true;
+    }
+
+    void awaitChoice() {
+        waitingForChoice_=true;
+        autoMode_=false;
+        autoStage_=AutoModeStage::None;
+        confirmedCycles_=0.;
+        phaseSec_=0.f;
+    }
+
+    bool enterNode(const SceneNode* node, bool crossfade, const FurnitureSpot* support=nullptr,bool wait=false) {
         if (!node) return false;
         if (cb_.canEnter && !cb_.canEnter(node,node->defaultSpeed,false)) return false;
+        if (support || node!=currentNode_) clearReservedPlacement();
         if (support) {
             furniture_=*support;
             anchorPos_={support->pos.x,support->pos.y,support->surfaceZ};
@@ -2159,7 +2448,16 @@ private:
             nodeQueue_.clear();
         }
         currentNode_        = node;
+        if (wait) awaitChoice();
+        else waitingForChoice_=false;
+        ++visit_;
+        confirmedCycles_=0.;
+        programBlocked_=false;
+        if (!node->isTransition && node->seqPos<=1) autoStageTimer_=0.f;
         speedIdx_           = node->defaultSpeed;
+        float peak=0.f;
+        for (const auto& a:actors_) peak=std::max(peak,a.excitement);
+        rhythm_.enter(peak);
         phaseSec_           = 0.0f;
         strokeFoleyAccum_   = 0.0f;
         holdAutoFloorLift();  // keep the previous stage's lift until the new stage has settled
@@ -2219,7 +2517,6 @@ private:
             if (lvl > 0.02f) ++noDirtDirtyHits_;
             noDirtMaxLevel_ = std::max(noDirtMaxLevel_, lvl);
             nat::clearPedEnvDirt(ped);
-            nat::clearPedBloodDamage(ped);
             if (logNow && len + 24 < sizeof(lvls)) {
                 const int n = std::snprintf(lvls + len, sizeof(lvls) - len, " %d:%.2f%s",
                                             static_cast<int>(i), lvl, actors_[i].isPlayer ? "(player)" : "");
@@ -2276,6 +2573,19 @@ private:
         }
     }
 
+    bool hasSoundSink() const { return cb_.onPlaySoundFrom || cb_.onPlaySound; }
+
+    void emitSound(const std::string& category,const ThreadActorState* emitter) const {
+        if (!hasSoundSink()) return;
+        // Keep the spatial reference for legacy foley, without assigning a voice to slot zero.
+        const auto* source=emitter ? emitter : actors_.empty() ? nullptr : &actors_.front();
+        const Vector3 pos=source ? nat::getEntityCoords(source->ped) : anchorPos_;
+        const bool female=!source || source->isFemale;
+        if (cb_.onPlaySoundFrom)
+            cb_.onPlaySoundFrom(category,pos,female,emitter ? emitter->ped : Ped{});
+        else cb_.onPlaySound(category,pos,female);
+    }
+
     void dispatchAnnotation(int actorSlot, const std::string& rawText) {
         if (actorSlot < 0 || actorSlot >= static_cast<int>(actors_.size())) return;
         ThreadActorState& a = actors_[static_cast<size_t>(actorSlot)];
@@ -2283,13 +2593,13 @@ private:
         if (text.empty()) return;
 
         if (text == "OStimClimax") {
-            triggerClimax(actorSlot);
+            if (!edging_ && !meter_.paused()) triggerClimax(actorSlot);
             return;
         }
         if (text == "OStimPeak") {
             peakAnnCooldown_ = 0.8f;
-            if (enableStrokeFoley_ && cb_.onPlaySound && activeSoundKind_ != "none") {
-                cb_.onPlaySound(activeSoundKind_, nat::getEntityCoords(a.ped), a.isFemale);
+            if (enableStrokeFoley_ && activeSoundKind_ != "none") {
+                emitSound(activeSoundKind_,&a);
             }
             return;
         }
@@ -2329,25 +2639,12 @@ private:
             return;
         }
         if (text == "OStimResetLooking" || text == "OStimUnsetLooking") {
-            if (currentNode_ && actorSlot < static_cast<int>(currentNode_->actors.size())) {
-                const SceneActorDef& ad = currentNode_->actors[static_cast<size_t>(actorSlot)];
-                a.lookPitch = std::clamp((ad.lookUp - ad.lookDown) / 90.0f, -1.0f, 1.0f);
-                a.lookYaw   = std::clamp((ad.lookLeft - ad.lookRight) / 90.0f, -1.0f, 1.0f);
-            } else {
-                a.lookPitch = 0.0f;
-                a.lookYaw   = 0.0f;
-            }
+            a.restoreLook(currentNode_ && actorSlot >= 0 && actorSlot < static_cast<int>(currentNode_->actors.size())
+                ? &currentNode_->actors[static_cast<size_t>(actorSlot)] : nullptr);
             return;
         }
         if (text.rfind("OStimSetLooking.", 0) == 0) {
-            const std::string args = text.substr(16);
-            const size_t comma = args.find(',');
-            if (comma != std::string::npos) {
-                const float upDeg   = std::strtof(args.substr(0, comma).c_str(), nullptr);
-                const float leftDeg = std::strtof(args.substr(comma + 1).c_str(), nullptr);
-                if (std::isfinite(upDeg))   a.lookPitch = std::clamp(upDeg / 90.0f, -1.0f, 1.0f);
-                if (std::isfinite(leftDeg)) a.lookYaw   = std::clamp(leftDeg / 90.0f, -1.0f, 1.0f);
-            }
+            a.setLook(text.substr(16));
             return;
         }
         if (text == "OStimResetSoS") {
@@ -2369,27 +2666,25 @@ private:
             const size_t comma = evName.find(',');
             if (comma != std::string::npos) evName.resize(comma);
             evName = strutil::toLower(strutil::trim(evName));
-            if (cb_.onPlaySound && !evName.empty()) {
+            if (hasSoundSink() && !evName.empty()) {
                 std::string cat = evName;
                 if (evName.find("spank") != std::string::npos || evName.find("slap") != std::string::npos) {
                     cat = "spank";
                 }
-                cb_.onPlaySound(cat, nat::getEntityCoords(a.ped), a.isFemale);
+                emitSound(cat,&a);
             }
             return;
         }
     }
 
     void updateStrokeFoley(float dtSec, float /*prevPhase*/) {
-        if (!enableStrokeFoley_ || !cb_.onPlaySound || activeSoundKind_ == "none" || peakAnnCooldown_ > 0.0f) return;
+        if (!enableStrokeFoley_ || !hasSoundSink() || activeSoundKind_ == "none" || peakAnnCooldown_ > 0.0f) return;
         const float strokesPerSec = std::clamp(currentDisplaySpeed() * 0.95f, 0.45f, 4.0f);
         const float interval      = 1.0f / strokesPerSec;
         strokeFoleyAccum_ += dtSec;
         if (strokeFoleyAccum_ >= interval) {
             strokeFoleyAccum_ -= interval;
-            const Vector3 pos = !actors_.empty() ? nat::getEntityCoords(actors_[0].ped) : anchorPos_;
-            const bool isFem  = !actors_.empty() ? actors_[0].isFemale : true;
-            cb_.onPlaySound(activeSoundKind_, pos, isFem);
+            emitSound(activeSoundKind_,nullptr);
         }
     }
 
@@ -2402,6 +2697,8 @@ private:
 
             if (a.isClimaxing) {
                 a.climaxTimer -= dtSec;
+                a.expression.progress(dtSec, a.climaxTimer, climaxDurationSec_);
+                if (!afterglow_) a.expression.recoveryLeft=0.f;
                 if (a.climaxTimer <= 0.0f) {
                     a.isClimaxing = false;
                     a.climaxTimer = 0.0f;
@@ -2427,19 +2724,19 @@ private:
                 continue;
             }
 
+            a.expression.breathe(dtSec, dispSpeed, a.baseExcInc > 0, a.isIdlePose);
             if (a.baseExcInc > 0.0f) {
                 const float sexMult = a.isFemale ? femaleExcitementMult_ : maleExcitementMult_;
                 const float gain = a.baseExcInc * speedBoost * 1.6f * sexMult * dtSec;
-                if (a.excitement < a.maxExcitement) {
-                    a.excitement = std::min(a.maxExcitement, a.excitement + gain);
-                }
-                if (a.excitement >= 100.0f) {
+                a.excitement = meter_.advance(a.excitement,a.maxExcitement,gain);
+                if (edging_) a.excitement=std::min(a.excitement,99.f);
+                if (!meter_.paused() && a.excitement >= 100.0f) {
                     triggerClimax(i);
                     continue;
                 }
             } else if (a.excitement > 0.0f && excitementDecayRate_ > 0.0f) {
                 // Slow natural cooldown during idle scenes
-                a.excitement = std::max(0.0f, a.excitement - excitementDecayRate_ * dtSec);
+                a.excitement = meter_.advance(a.excitement,a.maxExcitement,-excitementDecayRate_*dtSec);
             }
 
             // Periodic vocal moans when aroused or performing a moan action
@@ -2450,19 +2747,17 @@ private:
                     const float baseInterval  = std::max(1.1f, 5.2f - arousalFactor * 3.4f - dispSpeed * 0.35f);
                     a.moanCooldown            = baseInterval * moanIntervalScale_ * rng::nextFloat(0.80f, 1.25f);
 
-                    if (cb_.onPlaySound) {
-                        const std::string cat = a.roleMuffled ? "moan_muffled" : "moan";
-                        cb_.onPlaySound(cat, nat::getEntityCoords(a.ped), a.isFemale);
-                    }
+                    emitSound(a.roleMuffled ? "moan_muffled" : "moan",&a);
                 }
             }
         }
     }
 
-    void pushFacialUpdates() {
+    void pushFacialUpdates(float elapsed = .05f) {
         if (!cb_.onFacialUpdate) return;
         const float dispSpeed = currentDisplaySpeed();
-        for (const ThreadActorState& a : actors_) {
+        for (auto& a : actors_) {
+            a.faceElapsed = elapsed;
             std::string expr = "neutral";
             if (a.isClimaxing) {
                 expr = "climax";
@@ -2470,6 +2765,9 @@ private:
                 expr = a.roleExpr;
             } else if (!a.actionExpr.empty()) {
                 expr = a.actionExpr;
+            } else if (a.expression.recoveryLeft > 0.f && !a.isKissing &&
+                       !a.isGivingOral && !a.isReceivingOral) {
+                expr = "afterglow";
             } else if (a.roleMoan) {
                 expr = "moan";
             } else if (a.excitement >= 80.0f) {
@@ -2485,102 +2783,6 @@ private:
         }
     }
 
-    bool tryAutoOption(std::vector<size_t>& choices) {
-        while (!choices.empty()) {
-            const auto index=rng::nextIndex(choices.size());
-            if (navigateOption(choices[index]) || !cb_.canEnter) return true;
-            // A scoped pair can reject one route while another is compatible.
-            choices[index]=choices.back();
-            choices.pop_back();
-        }
-        return false;
-    }
-
-    void updateAutoMode(float dtSec) {
-        if (!currentNode_ || !graph_ || currentNode_->isTransition) return;
-
-        autoStageTimer_ += dtSec;
-        autoNavTimer_   -= dtSec;
-
-        float maxExc = 0.0f;
-        float avgExc = 0.0f;
-        for (const auto& a : actors_) {
-            maxExc = std::max(maxExc, a.excitement);
-            avgExc += a.excitement;
-        }
-        if (!actors_.empty()) avgExc /= static_cast<float>(actors_.size());
-
-        // Adjust speed organically with excitement in Main stage
-        if (autoSpeedControl_ && autoStage_ == AutoModeStage::Main && currentNode_->speeds.size() > 1) {
-            const int nSpeeds = static_cast<int>(currentNode_->speeds.size());
-            const int desired = std::clamp(static_cast<int>(std::floor((maxExc / 95.0f) * nSpeeds)), 0, nSpeeds - 1);
-            if (desired > speedIdx_ && autoStageTimer_ > 5.0f) {
-                setSpeed(speedIdx_ + 1);
-            }
-        }
-
-        if (autoNavTimer_ > 0.0f) return;
-
-        if (autoStage_ == AutoModeStage::Foreplay) {
-            if (autoStageTimer_ >= autoModeForeplayDurationSec_ || avgExc >= autoModeForeplayThreshold_) {
-                // Prefer a sexual navigation from current node
-                std::vector<size_t> sexualNavs;
-                for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
-                    const SceneNode* dst = graph_->findNode(currentNode_->navigations[i].destination);
-                    if (dst && dst->hasAnimation && graph_->isNodeSexual(*dst)) {
-                        sexualNavs.push_back(i);
-                    }
-                }
-                if (tryAutoOption(sexualNavs)) {
-                    autoStage_      = AutoModeStage::Main;
-                    autoStageTimer_ = 0.0f;
-                    autoNavTimer_   = autoModeAnimDurationSec_;
-                    return;
-                }
-                // Or pick any non-return forward navigation toward main action
-                std::vector<size_t> forwardNavs;
-                for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
-                    if (currentNode_->navigations[i].priority >= 0) {
-                        const SceneNode* dst = graph_->findNode(currentNode_->navigations[i].destination);
-                        if (dst && dst->hasAnimation) forwardNavs.push_back(i);
-                    }
-                }
-                tryAutoOption(forwardNavs);
-                autoNavTimer_ = std::max(5.0f, autoModeAnimDurationSec_ * 0.6f);
-            } else {
-                autoNavTimer_ = std::max(4.0f, autoModeForeplayDurationSec_ * 0.5f);
-            }
-        } else if (autoStage_ == AutoModeStage::Main) {
-            if (autoModePullout_ && maxExc >= autoModePulloutThreshold_) {
-                autoStage_      = AutoModeStage::Pullout;
-                autoStageTimer_ = 0.0f;
-                autoNavTimer_   = 4.0f;
-                return;
-            }
-            // Occasionally switch between valid sexual positions
-            std::vector<size_t> choices;
-            for (size_t i = 0; i < currentNode_->navigations.size(); ++i) {
-                if (currentNode_->navigations[i].priority < 0) continue;
-                const SceneNode* dst = graph_->findNode(currentNode_->navigations[i].destination);
-                if (dst && dst->hasAnimation && graph_->isNodeSexual(*dst)) {
-                    choices.push_back(i);
-                }
-            }
-            tryAutoOption(choices);
-            autoNavTimer_ = autoModeAnimDurationSec_;
-        } else if (autoStage_ == AutoModeStage::Pullout) {
-            const float triggerAt = std::min(98.0f, std::max(autoModePulloutThreshold_ + 4.0f, 95.0f));
-            if (maxExc >= triggerAt) {
-                triggerPullout();
-                autoStage_      = AutoModeStage::Foreplay;
-                autoStageTimer_ = 0.0f;
-                autoNavTimer_   = autoModeForeplayDurationSec_;
-            } else {
-                autoNavTimer_ = 3.0f;
-            }
-        }
-    }
-
     void publishSnapshot() {
         ThreadSnapshot snap{};
         snap.active         = active_;
@@ -2588,6 +2790,7 @@ private:
         snap.furnitureLabel = furniture_.label;
         snap.comboKey       = comboKey_;
         snap.speedIndex     = speedIdx_;
+        snap.meter          = meter_;
         snap.speedCount     = speedCount();
         snap.rolePermIndex  = rolePermIndex_;
         snap.rolePermTotal  = rolePermTotal_;

@@ -4,20 +4,26 @@
 
 namespace ae::runtime {
 struct Input {
-    static constexpr uint32_t A=0x1000,X=0x4000,B=0x2000,Left=0x4;
+    static constexpr uint32_t A=0x1000,X=0x4000,B=0x2000,Left=0x4,Right=0x8,Down=0x2;
+    static constexpr uint32_t direction(uint32_t mask) noexcept {
+        return mask==Left || mask==Right || mask==Down ? mask : 0;
+    }
     bool focus{},pad{},main{},keyDown{},trigger{};
     uint32_t buttons{},time{},choice{};
+    uint32_t endButton{Left};
+    uint64_t ticket{},generation{};
+    uint32_t panel{};
 };
 
 // Only the controls observed on the final confirmed frame are ours. Do not
 // capture an unrelated key pressed while a menu is waiting for the release.
 struct Release {
-    static constexpr uint32_t mask=Input::A|Input::X|Input::B|Input::Left;
+    static constexpr uint32_t mask=Input::A|Input::X|Input::B;
     uint32_t buttons{};
     bool key{},started{};
     uint64_t since{};
     void remember(const Input& f) {
-        buttons=f.buttons&mask;
+        buttons=f.buttons&(mask|Input::direction(f.endButton));
         key=f.keyDown;
         started=false;
     }
@@ -34,16 +40,31 @@ struct Controls {
     enum Action { None, Stop, Next, Cancel };
     bool neutral{}, armed{}, holding{}, keyboard{}, lastPad{};
     uint32_t started{},last{};
+    uint32_t lastEnd{Input::Left};
+    uint64_t ticket{},generation{};
+    uint32_t panel{};
     void clear() noexcept { *this={}; }
+
+    bool sameExtra(const Input& f) const noexcept {
+        return lastPad==f.pad && lastEnd==Input::direction(f.endButton) &&
+               ticket==f.ticket && generation==f.generation && panel==f.panel;
+    }
 
     Action sample(uint32_t kind,Input f) noexcept {
         if (!f.focus || !f.main) { clear(); return None; }
-        if (f.pad!=lastPad) { clear(); lastPad=f.pad; }
+        if (f.pad!=lastPad || (kind==AE_EXTRA && !sameExtra(f))) {
+            clear();
+            lastPad=f.pad;
+            lastEnd=Input::direction(f.endButton);
+            ticket=f.ticket;
+            generation=f.generation;
+            panel=f.panel;
+        }
         if (kind==AE_EXTRA) {
             if (!f.keyDown) keyboard=true;
             if (keyboard && f.keyDown) { clear(); return Stop; }
             const bool clean=!f.buttons && !f.trigger;
-            if (!f.pad || f.trigger || f.buttons!=Input::Left) {
+            if (!lastEnd || !f.pad || f.trigger || f.buttons!=lastEnd) {
                 armed=f.pad && clean;
                 holding=false;
                 return None;

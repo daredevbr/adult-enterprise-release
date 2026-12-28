@@ -32,12 +32,15 @@ static int resolve(AePiece& p) {
     }
     return p.variant ? 1 : -1;
 }
-static int read(Ped ped,const Closet& closet,AePiece* out,U32 capacity) {
+static int read(Ped ped,const Closet& closet,AePiece* out,U32 capacity,bool scene=false) {
     std::vector<md::WornItem> worn;
     if (!md::initMetaPed() || !md::readWorn(ped,worn) || worn.empty()) return -1;
     U32 n=0;
     for (auto& entry:worn) {
-        if (!garment(entry.cat) && !closet.includes(entry.item)) continue;
+        // The internal receipt covers accessories and base pieces that Estúdio
+        // may change. The public wardrobe query keeps its original scope.
+        if (!garment(entry.cat) && !closet.includes(entry.item) &&
+            !(scene && md::ensembleCategory(entry.cat,true,true))) continue;
         if (n>=capacity || !entry.cat || !entry.item) return -1;
         AePiece p{entry.item,0,entry.cat};
         if (entry.hasKey && entry.keyLo && entry.keyHi) {
@@ -154,7 +157,7 @@ struct SceneLook {
         Ped ped{who.a,who.b};
         if (hasSavedWardrobe(ped)) return false;
         before.resize(AE_MAX_PIECES);
-        int n=read(ped,closet,before.data(),AE_MAX_PIECES);
+        int n=read(ped,closet,before.data(),AE_MAX_PIECES,true);
         if (n<0) { before.clear(); return false; }
         before.resize(size_t(n));
         actor=who;
@@ -164,7 +167,7 @@ struct SceneLook {
         const Ped ped{actor.a,actor.b};
         AePiece result[AE_MAX_PIECES]{};
         if (!nat::isPedReadyToRender(ped)) return false;
-        const auto n=read(ped,closet,result,AE_MAX_PIECES);
+        const auto n=read(ped,closet,result,AE_MAX_PIECES,true);
         return n>=0 && ae::runtime::sameOutfit(before,{result,size_t(n)});
     }
 };

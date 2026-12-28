@@ -3,6 +3,9 @@
 // into a process-persistent PersistentXAudioCtx (published via __ADULTENTERPRISE_XAUDIO_CTX_V1) with
 // process-heap active PCM buffers. NEVER touches XAudio2/COM or calls FreeLibrary under
 // DllMain Loader Lock, eliminating 100% of ViceHook Insert reload deadlocks and audio UAFs.
+// Adult Enterprise, 2026-12-27. Port of pack routing, individual volume,
+// waveform sync and fades from charleskleinman/OStimGTA 5.7.0 baf15f5f
+// (GPL-3.0-only). AE keeps its v1 persistent context unchanged. See NOTICE.md.
 #pragma once
 
 #define WIN32_LEAN_AND_MEAN
@@ -24,6 +27,7 @@
 #include <vector>
 
 #include "natives.h"
+#include "ae/game/voice_files.hpp"
 
 namespace ostim {
 
@@ -67,7 +71,7 @@ public:
     AudioEngine& operator=(const AudioEngine&) = delete;
 
     // Initializes or reattaches to process-persistent XAudio2 (MUST run on script thread,
-    // NEVER under Loader Lock) and caches all .wav clips under `<baseDir>\sounds\`.
+    // NEVER under Loader Lock) and indexes .wav clips under `<baseDir>\sounds\`.
     bool init(const std::wstring& baseDir) {
         std::lock_guard<std::mutex> lock(mtx_);
         if (ready_ && ctx_) return true;
@@ -145,24 +149,15 @@ public:
         ctx_->masterVoice->SetVolume(muted_ ? 0.0f : volume_);
 
         // Resolve sounds root (supports passing either `...\OStimGTA` or `...\OStimGTA\sounds`)
-        categories_.clear();
-        lastPlayedIdx_.clear();
-        totalClips_ = 0;
+        playback_ = {};
+        files_.clear();
 
         std::wstring soundsRoot = trimTrailingSlash(baseDir);
         if (!endsWithInsensitive(soundsRoot, L"\\sounds")) {
             soundsRoot += L"\\sounds";
         }
 
-        loadCategoryLocked("moan_f",    soundsRoot + L"\\actor\\moan\\female");
-        loadCategoryLocked("moan_m",    soundsRoot + L"\\actor\\moan\\male");
-        loadCategoryLocked("climax_f",  soundsRoot + L"\\actor\\climax\\female");
-        loadCategoryLocked("climax_m",  soundsRoot + L"\\actor\\climax\\male");
-        loadCategoryLocked("thrust",    soundsRoot + L"\\effects\\thrust");
-        loadCategoryLocked("suck",      soundsRoot + L"\\effects\\suck");
-        loadCategoryLocked("suck_stop", soundsRoot + L"\\effects\\suck_stop");
-        loadCategoryLocked("spank",     soundsRoot + L"\\effects\\spank");
-        loadCategoryLocked("hj",        soundsRoot + L"\\effects\\HJ");
+        files_.load(soundsRoot);
 
         rngState_ = static_cast<uint32_t>(GetTickCount64() & 0xFFFFFFFFULL) | 1u;
         ready_    = true;
@@ -180,14 +175,77 @@ public:
         std::lock_guard<std::mutex> lock(mtx_);
         ready_ = false;
         ctx_   = nullptr;
-        categories_.clear();
-        lastPlayedIdx_.clear();
-        totalClips_ = 0;
+        playback_ = {};
+        files_.clear();
+    }
+
+    void setVoicePackFemale(const std::string& pack) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        femalePack_ = pack.empty() ? "default" : pack;
+    }
+
+    void setVoicePackMale(const std::string& pack) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        malePack_ = pack.empty() ? "default" : pack;
+    }
+
+    std::vector<std::string> listVoicePacks(bool female) const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return files_.bank.list(female);
+    }
+
+    size_t customVoicePackCount() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return files_.bank.packs.size();
+    }
+
+    void setVoiceVolumes(float female, float male) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        femaleVolume_ = ae::game::voice::level(female);
+        maleVolume_ = ae::game::voice::level(male);
+    }
+
+    ae::game::VoicePose sampleVoice(const ae::game::VoiceOwner& owner) const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        ae::game::VoicePose pose{};
+        if (ready_ && ctx_ && !muted_ && volume_ > .001f && moanVolume_ > .001f)
+            pose = playback_.sample(owner, GetTickCount64());
+        // Keep the binding across gaps so silence doesn't reset pose blending.
+        pose.owner = owner;
+        return pose;
+    }
+
+    // Script thread only. Never consult XAudio or take this lock on the face hook.
+    void tickVoices() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ready_ || !ctx_) return;
+        const auto now = GetTickCount64();
+        for (size_t i=0; i<playback_.tracks.size(); ++i) {
+            auto& track = playback_.tracks[i];
+            if (!track.owner.valid()) continue;
+            auto* voice = ctx_->voices[i].voice;
+            if (!voice) { track = {}; continue; }
+            const float fade = track.fade(now);
+            if (track.fading && fade <= 0.f) {
+                guardedStopVoice(voice);
+                track = {};
+                continue;
+            }
+            const float profile = track.overrideGain >= 0.f ? track.overrideGain :
+                                  track.female ? femaleVolume_ : maleVolume_;
+            const float gain = moanVolume_ * profile * fade;
+            if (gain != track.volume) {
+                voice->SetVolume(gain);
+                track.volume = gain;
+            }
+            if (now >= track.start && static_cast<float>(now-track.start) > track.duration+1150.f)
+                track = {};
+        }
     }
 
     void setVolume(float vol) {
         std::lock_guard<std::mutex> lock(mtx_);
-        volume_ = std::clamp(vol, 0.0f, 1.0f);
+        volume_ = ae::game::voice::level(vol);
         if (ctx_ && ctx_->masterVoice) {
             ctx_->masterVoice->SetVolume(muted_ ? 0.0f : volume_);
         }
@@ -200,7 +258,7 @@ public:
 
     void setMoanVolume(float vol) {
         std::lock_guard<std::mutex> lock(mtx_);
-        moanVolume_ = std::clamp(vol, 0.0f, 1.0f);
+        moanVolume_ = ae::game::voice::level(vol);
     }
 
     float getMoanVolume() const {
@@ -210,7 +268,7 @@ public:
 
     void setSfxVolume(float vol) {
         std::lock_guard<std::mutex> lock(mtx_);
-        sfxVolume_ = std::clamp(vol, 0.0f, 1.0f);
+        sfxVolume_ = ae::game::voice::level(vol);
     }
 
     float getSfxVolume() const {
@@ -238,7 +296,7 @@ public:
 
     size_t totalClipsLoaded() const {
         std::lock_guard<std::mutex> lock(mtx_);
-        return totalClips_;
+        return files_.bank.total;
     }
 
     // Script-thread playback stop (NEVER call from DllMain!).
@@ -247,6 +305,7 @@ public:
         if (ctx_) {
             stopAllCtxVoices(ctx_);
         }
+        playback_ = {};
     }
 
     void stop() { stopAll(); }
@@ -258,29 +317,19 @@ public:
                       Vector3 soundPos,
                       Vector3 camPos,
                       float camYawRad,
-                      float pitchScale = 1.0f) {
+                      float pitchScale = 1.0f,
+                      ae::game::VoiceRequest request = {}) {
         std::lock_guard<std::mutex> lock(mtx_);
         if (!ready_ || !ctx_ || !ctx_->xaudio || !ctx_->masterVoice || muted_ || volume_ <= 0.001f) {
             return false;
         }
 
-        const bool  isVocal = (cat.rfind("moan", 0) == 0 || cat.rfind("climax", 0) == 0);
-        const float catVol  = isVocal ? moanVolume_ : sfxVolume_;
-        if (catVol <= 0.001f) return false;
-
-        auto it = categories_.find(cat);
-        if (it == categories_.end() || it->second.empty()) return false;
-        const auto& clips = it->second;
-
-        // Pick random clip avoiding immediate back-to-back repeat when > 1 clip exists
-        size_t idx = nextRand() % clips.size();
-        auto lastIt = lastPlayedIdx_.find(cat);
-        if (clips.size() > 1 && lastIt != lastPlayedIdx_.end() && lastIt->second == idx) {
-            idx = (idx + 1 + (nextRand() % (clips.size() - 1))) % clips.size();
-        }
-        lastPlayedIdx_[cat] = idx;
-        const WavClip& clip = clips[idx];
-        if (clip.pcm.empty()) return false;
+        const auto kind = ae::game::voice::identify(cat, request);
+        const bool isVocal = kind != ae::game::VoiceKind::none;
+        const float catVol = isVocal
+            ? ae::game::voice::gain(request, moanVolume_, femaleVolume_, maleVolume_)
+            : sfxVolume_;
+        if (catVol <= .001f || !std::isfinite(camYawRad)) return false;
 
         // Compute distance attenuation & stereo panning from (soundPos - camPos) and camRight
         const float dx   = soundPos.x - camPos.x;
@@ -290,7 +339,7 @@ public:
 
         constexpr float kRefDist = 1.25f;
         constexpr float kMaxDist = 28.0f;
-        if (dist >= kMaxDist) return false;
+        if (!std::isfinite(dist) || dist >= kMaxDist) return false;
 
         float atten = 1.0f;
         if (dist > kRefDist) {
@@ -314,12 +363,33 @@ public:
         const float leftGain  = std::cos(panAngle) * atten;
         const float rightGain = std::sin(panAngle) * atten;
 
+        const std::string_view selected = request.owner.valid() && !request.pack.empty()
+            ? request.pack : std::string_view(request.female ? femalePack_ : malePack_);
+        const auto* chosen = files_.select(cat,kind,request.female,selected,pitchScale,[this]{return nextRand();});
+        if (!chosen) return false;
+        const auto& clip = *chosen;
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = clip.channels;
+        wfx.nSamplesPerSec = clip.rate;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = static_cast<uint16_t>(clip.channels*2);
+        wfx.nAvgBytesPerSec = clip.rate*wfx.nBlockAlign;
+
+        // Even an idle voice can have a short facial release tail. Retain
+        // only its value, never its binding, if this channel is recycled.
+        const auto held = playback_.sample(request.owner, GetTickCount64());
         // Acquire an idle voice (preferring matching channel/rate/bits) or steal oldest voice
-        PersistentVoiceSlot* slot = acquireVoiceSlotLocked(clip.wfx);
+        PersistentVoiceSlot* slot = acquireVoiceSlotLocked(wfx);
         if (!slot || !slot->voice) return false;
 
         // Stop & flush BEFORE touching slot->activePcm so XAudio2 is not reading it
+        const auto index = static_cast<size_t>(slot - ctx_->voices);
+        playback_.tracks[index] = {};
         guardedStopVoice(slot->voice);
+        XAUDIO2_VOICE_STATE stopped{};
+        slot->voice->GetState(&stopped, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+        if (stopped.BuffersQueued) return false;
 
         const size_t needBytes = clip.pcm.size();
         if (!ensureSlotPcmCapacity(*slot, needBytes)) {
@@ -328,11 +398,11 @@ public:
         std::memcpy(slot->activePcm, clip.pcm.data(), needBytes);
 
         const float clampedPitch = std::clamp(std::isfinite(pitchScale) ? pitchScale : 1.0f, 0.5f, 2.0f);
-        slot->voice->SetFrequencyRatio(clampedPitch);
-        slot->voice->SetVolume(catVol);
+        if (FAILED(slot->voice->SetFrequencyRatio(clampedPitch)) ||
+            FAILED(slot->voice->SetVolume(catVol))) return false;
 
         // Apply stereo output matrix (supports both mono and stereo WAV clips onto 1..8 channel output)
-        const uint32_t srcCh = clip.wfx.nChannels;
+        const uint32_t srcCh = wfx.nChannels;
         const uint32_t dstCh = masterChannels_;
         float matrix[16] = {};  // max 2 * 8 = 16 floats
         if (dstCh == 1) {
@@ -355,7 +425,7 @@ public:
                 matrix[3] = rightGain * kInvSqrt2;  // dst 1 <- src 1
             }
         }
-        slot->voice->SetOutputMatrix(ctx_->masterVoice, srcCh, dstCh, matrix);
+        if (FAILED(slot->voice->SetOutputMatrix(ctx_->masterVoice, srcCh, dstCh, matrix))) return false;
 
         XAUDIO2_BUFFER buf{};
         buf.AudioBytes = static_cast<UINT32>(needBytes);
@@ -366,19 +436,17 @@ public:
             return false;
         }
         if (FAILED(slot->voice->Start(0))) {
+            guardedStopVoice(slot->voice);
             return false;
         }
 
         slot->startedTick = GetTickCount64();
+        playback_.started(index,request,kind,clip.lip,clip.durationMs()/clampedPitch,
+                          clampedPitch,catVol,slot->startedTick,held);
         return true;
     }
 
 private:
-    struct WavClip {
-        WAVEFORMATEX         wfx{};
-        std::vector<uint8_t> pcm;
-    };
-
     // Pure-C SEH helpers (ZERO C++ objects with destructors inside __try!)
     static bool guardedPeekCtx(uintptr_t addr, PersistentXAudioCtx* out) {
         if (addr < 0x10000 || !out) return false;
@@ -509,103 +577,6 @@ private:
         return true;
     }
 
-    static bool parseWavFile(const std::wstring& filePath, WavClip& outClip) {
-        std::ifstream f(filePath, std::ios::binary | std::ios::ate);
-        if (!f.is_open()) return false;
-        const std::streamoff sz = f.tellg();
-        if (sz < 44 || sz > 32 * 1024 * 1024) return false;
-
-        std::vector<uint8_t> raw(static_cast<size_t>(sz));
-        f.seekg(0, std::ios::beg);
-        if (!f.read(reinterpret_cast<char*>(raw.data()), sz)) return false;
-
-        if (std::memcmp(raw.data(), "RIFF", 4) != 0 || std::memcmp(raw.data() + 8, "WAVE", 4) != 0) {
-            return false;
-        }
-
-        bool haveFmt  = false;
-        bool haveData = false;
-        WAVEFORMATEX wfx{};
-        std::vector<uint8_t> pcm;
-
-        size_t pos = 12;
-        while (pos + 8 <= raw.size()) {
-            const uint8_t* hdr = raw.data() + pos;
-            uint32_t chunkSize = 0;
-            std::memcpy(&chunkSize, hdr + 4, 4);
-            pos += 8;
-            if (pos + chunkSize > raw.size()) break;
-
-            if (std::memcmp(hdr, "fmt ", 4) == 0 && chunkSize >= 16) {
-                uint16_t formatTag     = 0;
-                uint16_t channels      = 0;
-                uint32_t sampleRate    = 0;
-                uint32_t avgBytesPerS  = 0;
-                uint16_t blockAlign    = 0;
-                uint16_t bitsPerSample = 0;
-                std::memcpy(&formatTag,     raw.data() + pos + 0,  2);
-                std::memcpy(&channels,      raw.data() + pos + 2,  2);
-                std::memcpy(&sampleRate,    raw.data() + pos + 4,  4);
-                std::memcpy(&avgBytesPerS,  raw.data() + pos + 8,  4);
-                std::memcpy(&blockAlign,    raw.data() + pos + 12, 2);
-                std::memcpy(&bitsPerSample, raw.data() + pos + 14, 2);
-
-                bool isPcm = (formatTag == WAVE_FORMAT_PCM);
-                // Also accept WAVE_FORMAT_EXTENSIBLE when SubFormat GUID is KSDATAFORMAT_SUBTYPE_PCM
-                if (formatTag == 0xFFFEu && chunkSize >= 40) {
-                    static constexpr uint8_t kPcmGuid[16] = {
-                        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-                        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
-                    };
-                    if (std::memcmp(raw.data() + pos + 24, kPcmGuid, 16) == 0) {
-                        isPcm = true;
-                    }
-                }
-
-                if (isPcm && (channels == 1 || channels == 2) &&
-                    bitsPerSample == 16 && sampleRate >= 8000 && sampleRate <= 192000) {
-                    wfx.wFormatTag      = WAVE_FORMAT_PCM;
-                    wfx.nChannels       = channels;
-                    wfx.nSamplesPerSec  = sampleRate;
-                    wfx.wBitsPerSample  = bitsPerSample;
-                    wfx.nBlockAlign     = (blockAlign != 0) ? blockAlign : static_cast<uint16_t>(channels * (bitsPerSample / 8));
-                    wfx.nAvgBytesPerSec = (avgBytesPerS != 0) ? avgBytesPerS : (sampleRate * wfx.nBlockAlign);
-                    wfx.cbSize          = 0;
-                    haveFmt             = true;
-                }
-            } else if (std::memcmp(hdr, "data", 4) == 0 && chunkSize > 0) {
-                pcm.assign(raw.data() + pos, raw.data() + pos + chunkSize);
-                haveData = true;
-            }
-
-            // RIFF chunks are 2-byte word-aligned
-            pos += (static_cast<size_t>(chunkSize) + 1u) & ~static_cast<size_t>(1u);
-        }
-
-        if (!haveFmt || !haveData || pcm.empty()) return false;
-        outClip.wfx = wfx;
-        outClip.pcm = std::move(pcm);
-        return true;
-    }
-
-    void loadCategoryLocked(const std::string& catName, const std::wstring& dirPath) {
-        WIN32_FIND_DATAW fd{};
-        const std::wstring pattern = dirPath + L"\\*.wav";
-        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
-        if (hFind == INVALID_HANDLE_VALUE) return;
-
-        auto& vec = categories_[catName];
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            WavClip clip{};
-            if (parseWavFile(dirPath + L"\\" + fd.cFileName, clip)) {
-                vec.push_back(std::move(clip));
-                ++totalClips_;
-            }
-        } while (FindNextFileW(hFind, &fd));
-        FindClose(hFind);
-    }
-
     void destroyVoiceSlot(PersistentVoiceSlot& s) {
         if (s.voice) {
             guardedDestroySourceVoice(s.voice);
@@ -670,6 +641,7 @@ private:
         }
 
         // Otherwise recreate source voice cleanly for the new channel layout (script thread only)
+        playback_.tracks[target] = {};
         destroyVoiceSlot(slot);
         IXAudio2SourceVoice* v = nullptr;
         if (FAILED(ctx_->xaudio->CreateSourceVoice(&v, &wfx, 0, 2.0f, nullptr, nullptr, nullptr)) || !v) {
@@ -693,9 +665,12 @@ private:
     mutable std::mutex                                     mtx_;
     PersistentXAudioCtx*                                   ctx_            = nullptr;
     uint32_t                                               masterChannels_ = 2;
-    std::unordered_map<std::string, std::vector<WavClip>>  categories_;
-    std::unordered_map<std::string, size_t>                lastPlayedIdx_;
-    size_t                                                 totalClips_     = 0;
+    ae::game::voice::Files                                 files_;
+    ae::game::voice::Playback<kMaxVoices>                  playback_;
+    std::string                                            femalePack_ = "default";
+    std::string                                            malePack_ = "default";
+    float                                                  femaleVolume_ = 1.f;
+    float                                                  maleVolume_ = 1.f;
     float                                                  volume_         = 0.85f;
     float                                                  moanVolume_     = 1.0f;
     float                                                  sfxVolume_      = 1.0f;

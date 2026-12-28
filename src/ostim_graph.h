@@ -1,4 +1,8 @@
 // src/ostim_graph.h — OStim scene graph, actions, translations, animation manifest & BFS router.
+// Adult Enterprise, 2026-12-27. Preserve declared role slots for OStimGTA 5.7.0 self-actions.
+// Adult Enterprise, 2026-12-24. Retain pack and creator labels for the scene menu.
+// Adult Enterprise, 2026-12-23. Changes to preserve explicit centered gaze in scene metadata.
+// Based on OStimGTA (GPL-3.0-only). See NOTICE.md.
 #pragma once
 
 #include <algorithm>
@@ -20,6 +24,7 @@
 #include <vector>
 
 #include "json_mini.h"
+#include "ae/core/scene_ids.hpp"
 #include "ae/game/content.hpp"
 
 namespace ostim {
@@ -400,6 +405,7 @@ struct SceneActorDef {
     float                              lookDown           = 0.0f;
     float                              lookLeft           = 0.0f;
     float                              lookRight          = 0.0f;
+    bool                               authoredLook       = false;
     std::vector<std::string>           tags;
     std::map<std::string, std::string> autoTransitions;
 
@@ -413,10 +419,29 @@ struct SceneActorDef {
 
 struct SceneActionRef {
     std::string type;       // lowercase action id or alias
-    int         actor     = 0;
+    int         actor     = -1;
     int         target    = -1;
     int         performer = -1;
     bool        explicitRoles = false;
+    bool        performerFromActor = false;
+
+    static SceneActionRef read(const JsonValue& action,int count) {
+        // Missing, fractional and out-of-range roles never name slot zero.
+        const auto slot=[count](const JsonValue& value) {
+            const double n=value.asNumber(-1.);
+            return value.isNumber() && n>=0 && n<count && std::floor(n)==n ? int(n) : -1;
+        };
+        SceneActionRef ref;
+        ref.type=strutil::toLower(action["type"].asString());
+        ref.actor=slot(action["actor"]);
+        ref.target=slot(action["target"]);
+        // Direction accepts actor as the default performer. This fallback
+        // does not authorize effects from an undeclared third role.
+        ref.performerFromActor=!action.has("performer");
+        ref.performer=ref.performerFromActor ? ref.actor : slot(action["performer"]);
+        ref.explicitRoles=ref.performer>=0 && ref.target>=0;
+        return ref;
+    }
 };
 
 struct NavOption {
@@ -430,7 +455,7 @@ struct NavOption {
 };
 
 struct SceneNode {
-    std::string                        id;  // lowercase stem
+    std::string                        id;  // lowercase stem, scoped in memory for collisions
     std::string                        displayName;
     std::string                        rawName;
     std::string                        modpack;
@@ -447,6 +472,7 @@ struct SceneNode {
     std::vector<std::string>           tags;
     std::vector<SceneActorDef>         actors;
     std::vector<SceneActionRef>        actions;
+    bool                               incompleteActions = false;
     std::vector<NavOption>             navigations;
     std::map<std::string, std::string> autoTransitions;
     bool                               hasAnimation             = false;
@@ -459,6 +485,10 @@ struct SceneNode {
     std::string                        seqNext;                 // next scene id ("" for the last one)
     int                                seqPos                   = 0;  // 1-based position
     int                                seqLen                   = 0;  // scenes in the sequence (>= 2)
+    bool                               seqUnresolved            = false;  // not safe to queue as a single scene
+    std::string                        creator;                 // explicit scene credit, or empty
+    std::string                        packTitle;               // display label only, never a lookup key
+    bool                               isBasePack{};
 
     int actorCount() const { return static_cast<int>(actors.size()); }
 
@@ -532,7 +562,7 @@ public:
         const auto t2 = Clock::now();
         loadActions(root / "data" / "actions");
         const auto t3 = Clock::now();
-        loadScenes(root / "data" / "scenes");
+        loadScenes(root / "data" / "scenes", loadPackTitles(root / "ae-library.json"));
         const auto t4 = Clock::now();
         linkGraph();
         const auto t5 = Clock::now();
@@ -869,11 +899,12 @@ private:
 #pragma pack(pop)
     static_assert(sizeof(OAnimHeaderPod) == 48, "OAnimHeaderPod must be 48 bytes");
 
-    static bool loadJsonPathFast(const std::filesystem::path& path, JsonValue& out) {
+    static bool loadJsonPathFast(const std::filesystem::path& path, JsonValue& out,
+                                 std::streamoff limit = 128LL * 1024LL * 1024LL) {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f.is_open()) return false;
         const std::streamoff sz = f.tellg();
-        if (sz <= 0 || sz > 128LL * 1024LL * 1024LL) return false;
+        if (sz <= 0 || sz > limit) return false;
         std::string buf(static_cast<size_t>(sz), '\0');
         f.seekg(0, std::ios::beg);
         if (!f.read(buf.data(), sz)) return false;
@@ -1120,12 +1151,62 @@ private:
         }
     }
 
-    void loadScenes(const std::filesystem::path& dir) {
+    using PackTitles = std::unordered_map<std::string, std::string>;
+
+    // Titles and credits are plain display text. Never use them as paths or scene IDs.
+    static std::string displayLabel(const JsonValue& value, bool archive = false) {
+        if (!value.isString()) return {};
+        std::string text = strutil::trim(value.asString());
+        if (archive && text.size() >= 4 && strutil::toLower(text.substr(text.size() - 4)) == ".zip")
+            text = strutil::trim(text.substr(0, text.size() - 4));
+        if (text.empty() || text.size() > 235 || text.back() == '.' ||
+            text.find_first_of("<>:\"|?*\\/~") != std::string::npos) return {};
+        for (unsigned char c : text) if (c < 32 || c == 127) return {};
+        for (const char* mark : {"\xe2\x80\xaa", "\xe2\x80\xab", "\xe2\x80\xac", "\xe2\x80\xad",
+                                 "\xe2\x80\xae", "\xe2\x81\xa6", "\xe2\x81\xa7", "\xe2\x81\xa8", "\xe2\x81\xa9"})
+            if (text.find(mark) != std::string::npos) return {};
+        return text;
+    }
+
+    static PackTitles loadPackTitles(const std::filesystem::path& path) {
+        std::error_code ec;
+        JsonValue receipt;
+        if (!ae::content::ordinary(path) || !std::filesystem::is_regular_file(path, ec) ||
+            std::filesystem::hard_link_count(path, ec) != 1 ||
+            !loadJsonPathFast(path, receipt, 256 * 1024) || !receipt.isObject() ||
+            !receipt["schema"].isNumber() || receipt["schema"].asNumber() != 1 ||
+            !receipt["packs"].isArray()) return {};
+        const auto& packs = receipt["packs"].asArray();
+        if (packs.empty() || packs.size() > 32) return {};
+        PackTitles titles;
+        std::unordered_set<std::string> ids, names;
+        for (const auto& pack : packs) {
+            if (!pack.isObject()) return {};
+            const auto id = pack["id"].asString();
+            const auto label = pack["label"].asString();
+            if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                !ids.insert(id).second || label != (titles.empty() ? "OStim" : "Pack_" + id.substr(0, 12)))
+                return {};
+            const auto title = displayLabel(pack["name"], true);
+            if (title.empty() || !names.insert(strutil::toLower(title)).second ||
+                !titles.emplace(label, title).second) return {};
+        }
+        return titles;
+    }
+
+    void loadScenes(const std::filesystem::path& dir, const PackTitles& titles) {
         std::error_code ec;
         if (!ae::content::local(dir)) return;
 
         nodes_.reserve(8192);
         nodeOrder_.reserve(8192);
+        struct Parsed {
+            SceneNode node;
+            std::vector<PendingInboundNav> inbound;
+        };
+        std::vector<Parsed> pending;
+        pending.reserve(8192);
+        ae::SceneIds ids;
 
         auto it=std::filesystem::recursive_directory_iterator(
                  dir, std::filesystem::directory_options::skip_permission_denied, ec);
@@ -1140,13 +1221,26 @@ private:
             if (!loadJsonPathFast(p, root) || !root.isObject()) continue;
 
             const std::string stemRaw = p.stem().string();
-            SceneNode node{};
+            auto& parsed=pending.emplace_back();
+            auto& node=parsed.node;
             node.id                = strutil::toLower(stemRaw);
             node.fileStem          = stemRaw;
             node.rawName           = root["name"].asString(stemRaw);
             node.displayName       = translate(node.rawName);
             node.modpack           = strutil::trim(root["modpack"].asString());
+            // The converter reserves OStim for its base. A legacy flat scene needs an explicit label.
+            if (node.modpack.empty() || strutil::toLower(node.modpack) == "ostim") {
+                const auto rel = p.lexically_relative(dir);
+                if (rel.has_parent_path()) {
+                    const auto first = rel.begin()->u8string();
+                    node.isBasePack = strutil::toLower(std::string(first.begin(), first.end())) == "ostim";
+                } else node.isBasePack = !node.modpack.empty();
+            }
             if (node.modpack.empty()) node.modpack = "Adult Enterprise";
+            node.creator = displayLabel(root["creator"]);
+            if (node.creator.empty()) node.creator = displayLabel(root["author"]);
+            const auto title = titles.find(node.modpack);
+            node.packTitle = title == titles.end() ? node.modpack : title->second;
             node.lengthSec         = std::max(0.1f, root["length"].asFloat(2.0f));
             node.defaultSpeed      = root["defaultSpeed"].asInt(0);
             node.destination       = strutil::toLower(root["destination"].asString());
@@ -1181,7 +1275,7 @@ private:
 
             if (const JsonValue* tags = root.find("tags"); tags && tags->isArray()) {
                 for (const JsonValue& tv : tags->asArray()) {
-                    if (tv.isString()) node.tags.push_back(strutil::toLower(tv.asString()));
+                    if (tv.isString()) node.tags.push_back(strutil::toLower(strutil::trim(tv.asString())));
                 }
             }
 
@@ -1224,10 +1318,13 @@ private:
                         a.lookDown  = av["lookDown"].asFloat(0.0f);
                         a.lookLeft  = av["lookLeft"].asFloat(0.0f);
                         a.lookRight = av["lookRight"].asFloat(0.0f);
+                        // An explicitly centered look has priority too.
+                        a.authoredLook = av["lookUp"].isNumber() || av["lookDown"].isNumber() ||
+                                         av["lookLeft"].isNumber() || av["lookRight"].isNumber();
 
                         if (const JsonValue* atags = av.find("tags"); atags && atags->isArray()) {
                             for (const JsonValue& tv : atags->asArray()) {
-                                if (tv.isString()) a.tags.push_back(strutil::toLower(tv.asString()));
+                                if (tv.isString()) a.tags.push_back(strutil::toLower(strutil::trim(tv.asString())));
                             }
                         }
                         if (const JsonValue* aat = av.find("autoTransitions"); aat && aat->isObject()) {
@@ -1250,19 +1347,13 @@ private:
                 }
             }
 
+            if (const JsonValue* acts = root.find("actions"); acts && !acts->isArray())
+                node.incompleteActions=true;
             if (const JsonValue* acts = root.find("actions"); acts && acts->isArray()) {
                 for (const JsonValue& acv : acts->asArray()) {
-                    if (!acv.isObject()) continue;
-                    SceneActionRef ref{};
-                    ref.type      = strutil::toLower(acv["type"].asString());
-                    ref.actor     = acv["actor"].asInt(0);
-                    ref.target    = acv.has("target") ? acv["target"].asInt(ref.actor) : ref.actor;
-                    ref.performer = acv.has("performer") ? acv["performer"].asInt(ref.actor) : ref.actor;
-                    const auto role=[](const JsonValue& v,int value) {
-                        return v.isNumber() && (value==0 || value==1) && v.asNumber()==value;
-                    };
-                    ref.explicitRoles=role(acv.has("performer")?acv["performer"]:acv["actor"],ref.performer)
-                                      && role(acv["target"],ref.target);
+                    if (!acv.isObject()) { node.incompleteActions=true; continue; }
+                    auto ref=SceneActionRef::read(acv,node.actorCount());
+                    if (ref.type.empty() || !ref.explicitRoles) node.incompleteActions=true;
                     if (!ref.type.empty()) node.actions.push_back(std::move(ref));
                 }
             }
@@ -1286,16 +1377,37 @@ private:
                         // Inbound navigation declared by external animation packs (origin -> this node)
                         opt.rawDestination = node.id;
                         opt.destination    = node.id;
-                        pendingInboundNavs_.push_back(PendingInboundNav{org, std::move(opt)});
+                        parsed.inbound.push_back(PendingInboundNav{org, std::move(opt)});
                     }
                 }
             }
 
-            const std::string idCopy = node.id;
-            if (nodes_.find(idCopy) == nodes_.end()) {
-                nodeOrder_.push_back(idCopy);
+            ids.add(strutil::toLower(node.modpack),node.id);
+        }
+
+        for (auto& parsed:pending) {
+            auto& node=parsed.node;
+            const auto pack=strutil::toLower(node.modpack);
+            auto resolve=[&](const std::string& id) { return ids.resolve(pack,id); };
+            node.id=resolve(node.id);
+            if (node.id.empty()) continue;
+            node.destination=resolve(node.destination);
+            node.origin=resolve(node.origin);
+            for (auto& [_,dst]:node.autoTransitions) dst=resolve(dst);
+            for (auto& actor:node.actors)
+                for (auto& [_,dst]:actor.autoTransitions) dst=resolve(dst);
+            for (auto& nav:node.navigations)
+                nav.destination=nav.rawDestination=resolve(nav.rawDestination);
+            for (const auto& nav:node.navigations)
+                if (nav.destination.empty() && isForwardNav(nav)) node.seqUnresolved=true;
+            std::erase_if(node.navigations,[](auto& nav){return nav.destination.empty();});
+            for (auto& nav:parsed.inbound) {
+                nav.originId=resolve(nav.originId);
+                nav.opt.destination=nav.opt.rawDestination=node.id;
+                if (!nav.originId.empty()) pendingInboundNavs_.push_back(std::move(nav));
             }
-            nodes_[idCopy] = std::move(node);
+            nodeOrder_.push_back(node.id);
+            nodes_.emplace(nodeOrder_.back(),std::move(node));
         }
 
         std::sort(nodeOrder_.begin(), nodeOrder_.end());
@@ -1412,14 +1524,20 @@ private:
         linkSequences();
     }
 
-    // "Next" / "Next(climax)" navigation or a next / arrow_right icon.
-    static bool isForwardNav(const NavOption& nav) {
+    static std::string forwardLabel(const NavOption& nav) {
         std::string d;
         d.reserve(nav.descriptionKey.size());
         for (const char ch : nav.descriptionKey) {
             if (ch != ' ') d.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
         }
-        if (d == "next" || d == "next(climax)") return true;
+        return d;
+    }
+
+    // "Next" / "Next(climax)" navigation or a next / arrow_right icon.
+    static bool isForwardNav(const NavOption& nav) {
+        const auto d = forwardLabel(nav);
+        // Video Scene Studio (5.5) names the explicit edge "Next segment".
+        if (d == "next" || d == "next(climax)" || d == "nextsegment") return true;
         const size_t slash = nav.icon.find_last_of('/');
         const std::string icon = strutil::toLower(slash == std::string::npos ? nav.icon : nav.icon.substr(slash + 1));
         return icon == "next" || icon == "arrow_right";
@@ -1485,6 +1603,21 @@ private:
             }
             ++loadStats_.sequences;
             loadStats_.sequencedScenes += static_cast<size_t>(len);
+        }
+        // A missing link, fork, merge or cycle must not turn a declared
+        // forward step into a silently truncated playlist item.
+        for (const auto& id:nodeOrder_) {
+            auto& n=nodes_.at(id);
+            if (!playable(n)) continue;
+            for (const auto& nav:n.navigations) {
+                if (!isForwardNav(nav) || (!n.seqNext.empty() && nav.destination==n.seqNext)) continue;
+                // Some last stages offer a climax transition back to the same
+                // scene. Keep it available manually, never enqueue or trigger it.
+                // Direct self-links, broken routes and real cycles stay invalid.
+                if (n.seqPos>0 && n.seqPos==n.seqLen && nav.destination==n.id &&
+                    nav.routeNodes.size()>1 && forwardLabel(nav)=="next(climax)") continue;
+                n.seqUnresolved=true;
+            }
         }
     }
 };
