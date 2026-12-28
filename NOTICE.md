@@ -1,10 +1,28 @@
-# Adult Enterprise 0.5.1 • Notices and credits
+# Adult Enterprise 0.6.0 • Notices and credits
 
-Adult Enterprise is a modified, unofficial fork of [OStimGTA](https://github.com/charleskleinman/OStimGTA) by charleskleinman and contributors. Its original copyright and license notices apply. This build is distributed under the GNU GPL version 3 only, without warranty. See [LICENSE](LICENSE). Corresponding source is available in the same [release](https://github.com/daredevbr/adult-enterprise-release/releases/tag/v0.5.1).
+Adult Enterprise is a modified, unofficial fork of [OStimGTA](https://github.com/charleskleinman/OStimGTA) by charleskleinman and contributors. Its original copyright and license notices apply. This build is distributed under the GNU GPL version 3 only, without warranty. See [LICENSE](LICENSE). The matching sources and build scripts accompany this release in `AdultEnterprise-0.6.0-source.zip`.
 
-On 24 December 2026, the installer, manual archives and library manager were adapted to the VISE plugin directory on LARP. The native plugin and its descriptor remain at 0.5.0.
+On 28 December 2026, Adult Enterprise updated the in-scene interface, content and voice management, motion handling, client API, installer and local converter. The installer can download a pinned OStimNG archive from its authors on first use. The archive, converted library and third-party packs are not embedded in the distribution.
 
 Our changes through 23 December 2026 include an independent module and storage layout, actor validation, playback and session control, the native client API, shared phone interface, Windows setup and local pack builder. The motion decoder, contact estimator and graph converter were adapted for offline conversion with validated inputs, local caching, change records and restoration. No service affiliation or upstream endorsement is implied.
+
+## OStimGTA 5.7.0 · Estúdio e Biblioteca
+
+Em 27/12/2026 e 28/12/2026 adaptamos trechos e formatos do [OStimGTA de charleskleinman e colaboradores](https://github.com/charleskleinman/OStimGTA/tree/baf15f5ff29e3acd54bc816749d399c5bdd8aa69) sob [GPL versão 3](LICENSE). Os ajustes alcançam áudio, expressões, câmera, figurino, papéis, ritmo e comandos em `src/`, `src/ae/game/` e `src/ae/runtime/`, e leitura e conversão em `tools/library/inspect_hkx.py`, `tools/library/convert_ostim.py`, `tools/library/tools/ae_convert/` e `tools/library/tools/ae_addons/`. A Biblioteca também preserva as atribuições de [5.6.0.3](https://github.com/charleskleinman/OStimGTA/tree/a5c8b03). Os exemplos de nomes e pacotes nos protótipos são ilustrativos. Os executáveis não incluem gravações de terceiros nem animações de jogos.
+
+## OStimGTA v5.5.0 · Estúdio e figurino
+
+Em 27/12/2026 adaptamos a consulta e o envio de peças de vestuário de `src/undress_metaped.h`, a profundidade de campo de `src/natives.h` e os controles de câmera da [versão 5.5.0 de charleskleinman e colaboradores](https://github.com/charleskleinman/OStimGTA/tree/169461ba1d18dd847af510206cea39a13f55202b), sob [GPL versão 3](LICENSE). Os arquivos modificados incluem `src/vsu_undress.h`, `src/undress_metaped.h`, `src/natives.h`, `src/freecam.h` e `src/ae/game/ensemble*.inl`. O AE mantém a interface própria e verifica a identidade dos participantes a cada troca. O instalador não distribui ativos de jogo nem pacotes de animações de terceiros.
+
+## OStimGTA · estúdio de cena
+
+Em 24/12/2026 adaptamos a partir da [revisão 03e1b38 de charleskleinman e colaboradores](https://github.com/charleskleinman/OStimGTA/tree/03e1b387a262e415c08dcc139de36487759eb103), sob a [GPL versão 3](LICENSE), os controles de câmera e a chamada de luz local em `src/freecam.h` e `src/natives.h`. As rotinas de pausa e iluminação inspiraram a implementação do estúdio em `src/ae/game/`. O AE mantém seu próprio menu, relógio de serviço, vínculo dos atores e política de retorno.
+
+## OStimGTA v5.0.0 · adaptação de movimento
+
+Em 23/12/2026 o Adult Enterprise adaptou partes de [OStimGTA v5.0.0](https://github.com/charleskleinman/OStimGTA/tree/1f9c47da760ad0b5b497f8dba94ea2f7a7d2af8a), de charleskleinman e colaboradores, sob [GPL versão 3](LICENSE). A origem é consultada somente como fonte. Nenhum executável do OStimGTA é necessário. Permanecem os créditos e as licenças abaixo.
+
+A revisão altera `facial_engine.h`, `skeleton_engine.h`, `body_physics.h`, `ppa_engine.h`, `undress_metaped.h`, `ostim_graph.h`, `ostim_thread.h`, `OStimGTA.cpp` e auxiliares em `src/ae/game/`. Ela adapta expressões, olhar, respiração, contato e preservação da forma do corpo ao ciclo de sessão do Adult Enterprise. Ambos os consumidores continuam usando o SDK do AE.
 
 ## Work Issues 0.4.0 and Onlygram
 
@@ -12,7 +30,7 @@ The conversation icon and input and drawing techniques in `src/ae/game/phone_can
 
 ## VISE
 
-The two Game UI headers under `third_party/vise` come from VISE. The [MIT notice](third_party/vise/LICENSE) is included. This release targets the official Windows Runner Bundle 0.9.10 with the bundled compatibility bridge. Runtime DLLs are not included.
+The two Game UI headers under `third_party/vise` come from VISE. The [MIT notice](third_party/vise/LICENSE) is included. The headers are from VISE 1.1.0. Use the compatibility bridge supplied with VISE. Runtime DLLs are not included.
 
 ## Upstream notices
 

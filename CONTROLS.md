@@ -1,42 +1,31 @@
-# Meet the controls
+# Scene studio • Estúdio de cena
 
-AE can run its own scenes or play one for another mod. In free roam, make sure the game has focus and your phone is away. Tap the **semicolon** key to open the start menu. If a companion mod already has the floor, use its prompts and finish that activity first.
+[English guide](README.md) · [Guia em português](LEIA-ME.md)
 
-## Standalone scenes
+Keep the game in focus and put the phone away. In free roam, tap the **semicolon** key on a US keyboard to open AE. In a job, use the activity prompts. These are defaults. Check `AdultEnterprise.ini` in the VISE plugin folder if you use another keyboard layout or have remapped a key.
 
-Default keys below use a US keyboard. On a different layout, check your bindings in the menu or `plugins/AdultEnterprise.ini` (under `bin` on More Better, or in your configured plugin directory) after the first launch.
+Com o jogo em primeiro plano, guarde o telefone. No modo livre, abra o AE pela tecla **ponto e vírgula** do teclado americano. Em um serviço, siga os comandos da atividade. Se o teclado tiver outro layout ou você tiver alterado os atalhos, confira `AdultEnterprise.ini` na pasta de plugins do VISE.
 
-| Press | What it does |
-|---|---|
-| `;` | Open the start menu, or toggle the scene menu during playback |
-| Hold `;` for 1 second while idle | Start a solo scene |
-| Arrow keys, Enter, Backspace or Esc | Browse, select or go back |
-| `K` | Browse and search scenes during playback |
-| `,` and `.` | Step down or up through the speeds a scene offers |
-| `/` | Open alignment controls |
-| `L` | Toggle automatic progression |
-| `P` | Request the scene's finish action where supported |
-| `-` | Hide or show the HUD |
-| `End` | End a scene and hand back control |
-
-While you're typing a search, the keys belong to that text field. Leave it before trying another shortcut. Let go between inputs. Available motions depend on participants, current position, furniture and the installed packs.
-
-## Want a different angle?
-
-Use the apostrophe key `'` during a scene to toggle the camera. Close the menu to use **Tab** or **O** for orbit. **WASD** moves the camera, **E / Q** raises or lowers it when those keys are free, and **Shift / Alt** changes the pace. Use **Z / X** or the square brackets for the field of view. Toggle the camera off to return.
-
-## Onlygram and Work Issues
-
-Open the phone with **D-pad Up**. The VISE keyboard plugin maps that to **Up Arrow** by default. Look for Onlygram after the client unlocks its inbox.
-
-| Action | Xbox | Keyboard |
+| Input / Comando | English | Português |
 |---|---|---|
-| Move in a list | D-pad up or down | Up or Down |
-| Open or confirm | A | Enter or Space |
-| Back one level | B | Backspace or Esc |
-| Turn a page of longer text | LB or RB | Page Up or Page Down |
-| Change language when offered | X | Tab |
+| D-pad / Setas | Move through the panel | Navegar pelo painel |
+| A / Enter | Confirm a highlighted option | Confirmar a escolha |
+| B / Esc | Back one level | Voltar um nível |
+| X / F | Toggle a favorite on a supported row | Marcar ou desmarcar uma favorita |
+| LB / RB or Q / E | Change parts at the root, or adjust the selected speed | Trocar de etapa na raiz ou ajustar a velocidade selecionada |
+| C | Camera | Câmera |
+| I | Wardrobe | Figurino |
+| Y / J | Photo pause | Pausa para foto |
+| End | Request the end of the active scene | Pedir o encerramento da cena |
 
-With [Work Issues](https://github.com/daredevbr/work-issues-release/blob/v0.5.1/GUIDE.md), finish **Boobie Time** first. Open Boobie's chat as Lucia in free roam. Read the three parts, then choose **Open QoS** to find a club. Delights also needs **First Impressions** and an open venue. Use the desk prompt, hold **D-pad Right** on its own for about half a second or press **U**. During a dance, **X** changes the move and **A** ends it. During a hug or kiss, **A** cancels.
+## Try the studio
 
-For an Extra, leave any submenu first. On the main scene panel hold **D-pad Left** alone for one second, or press **End**. Give the mod a moment to finish and return control. An ordinary Back press in a submenu only takes you up one level.
+Choose a posture for each participant or go directly to a combination in **More poses**. The available options depend on your library and location. Open a pack, choose an action and pick an animation. If the package offers a single climax route, its button takes you straight there. Multiple endings keep their choices. Use manual steps to repeat a part or start a playlist for automatic progression.
+
+Photo pause lets you inspect up to two seconds on either side of the paused pose. Only the animation pauses. Resume at the original point. Use a capture tool of your choice for pictures. In a Work Issues Extra, tap left to navigate. By default, holding left for a second requests an end. Release the control before selecting again. Check shortcuts if you have remapped or disabled the hold.
+
+## Experimente o estúdio
+
+Escolha a postura de cada pessoa ou vá direto à combinação em **Mais poses**. As opções dependem da biblioteca e do local. Dentro de um pacote, escolha a ação e a animação. Se houver uma única rota de clímax, o botão **Clímax** abre esse final diretamente. Havendo mais de uma, você continua escolhendo. No modo manual, a etapa atual se repete. As listas iniciadas por você avançam automaticamente.
+
+A pausa para foto permite examinar até dois segundos antes e depois do ponto pausado. Só a animação para. Retome no ponto original e use a ferramenta de captura de sua preferência. No Extra do Work Issues, dê um toque curto à esquerda para navegar. Por padrão, segurar à esquerda por um segundo pede o fim da atividade. Solte o botão antes de escolher de novo. Se mudou ou desativou esse comando, confira os atalhos.

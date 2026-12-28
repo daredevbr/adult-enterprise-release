@@ -3,7 +3,6 @@
 from pathlib import Path
 import argparse
 import hashlib
-from importlib.metadata import distribution
 import json
 import os
 import re
@@ -12,14 +11,14 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.5.1"
-RUNTIME_VERSION = "0.5.0"  # This release updates the tools and file layout only.
+VERSION = "0.6.0"
+RUNTIME_VERSION = VERSION
 STEM = "AdultEnterprise-" + VERSION
 APP = "AE-Animation-Manager"
 TOOLS = ROOT / "tools/manager"
 BASE_FILES = ("AdultEnterprise.asi", "AdultEnterprise.manifest.json")
-MODULE = "46342cd93b0c6ae5d5d566314e64c3bd2bb0ef30604589b5f894a647245b4017"
-DESCRIPTOR = "dceeae5ac37cba520e627a09b532dbc4df7f5abb53489ac6dfc875fe6816b4b3"
+MODULE = "bdae303a34edc2379915a93dce6de7d8f8bef632fcb8509bb361a8bbde9cf6d6"
+DESCRIPTOR = "a942883c5ccc8762fc174c4000663e286a22ae0782461123eda43e6aa8f8ca98"
 REFERENCES = ("mscorlib", "System", "System.Core", "System.Drawing", "System.Windows.Forms",
               "System.Web.Extensions")
 
@@ -68,7 +67,8 @@ def setup(binaries, work, output):
     compile_dir.mkdir()
     values = check_module(binaries)
     fields = dict(Version=VERSION, Module=MODULE, Manifest=DESCRIPTOR,
-                  Header=values["sdkSha256"], Phone=values["onlygramSdkSha256"])
+                  Header=values["sdkSha256"], Phone=values["onlygramSdkSha256"],
+                  Converter=sha((output / (APP + ".exe")).read_bytes()))
     code = ("namespace AdultEnterprise.Setup { internal static class Build {\n" +
             "".join('internal const string ' + name + ' = "' + val + '";\n'
                     for name, val in fields.items()) + "} }\n")
@@ -77,64 +77,31 @@ def setup(binaries, work, output):
     exe = output / (STEM + "-Setup.exe")
     args = ["/nologo", "/noconfig", "/nostdlib+", "/target:exe", "/platform:x64", "/langversion:7.3",
             "/utf8output", "/codepage:65001", "/optimize+", "/deterministic+", "/warn:4",
-            "/warnaserror+", "/out:" + str(exe), "/win32manifest:" + str(TOOLS / "app.manifest"),
+            "/warnaserror+", "/define:AE_BASE", "/define:AE_PLAYER", "/out:" + str(exe), "/win32manifest:" + str(TOOLS / "app.manifest"),
             f"/pathmap:{compile_dir}=/build,{ROOT}=/adult-enterprise-release"]
     args.extend("/reference:" + str(framework / (name + ".dll")) for name in REFERENCES)
     resources = {name: (binaries / name).read_bytes() for name in BASE_FILES}
     resources.update({k: (ROOT / k).read_bytes() for k in ("LICENSE", "NOTICE.md")})
     resources["THIRD_PARTY.txt"] = (ROOT / "third_party/vise/LICENSE").read_bytes()
+    resources["AE.Converter"] = (output / (APP + ".exe")).read_bytes()
+    require(sha(resources["AE.Converter"]) == fields["Converter"], "Animation manager changed during build.")
     for name, data in resources.items():
         (compile_dir / name).write_bytes(data)
         args.append(f"/resource:{name},{name},private")
     run(compile_dir, "dotnet", compiler(), *args, "Build.cs", *sorted(TOOLS.glob("*.cs")))
 
 
-def app_licenses():
-    files = []
-    for title, path in (
-        ("Adult Enterprise", ROOT / "NOTICE.md"),
-        ("GNU General Public License", ROOT / "LICENSE"),
-        ("VISE", ROOT / "third_party/vise/LICENSE"),
-        ("Python", Path(sys.base_prefix) / "LICENSE.txt"),
-        ("Tk", Path(sys.base_prefix) / "tcl/tk8.6/license.terms"),
-    ):
-        files.append((title, path))
-    for p in sorted((ROOT / "licenses").glob("*.txt")):
-        files.append((p.name, p))
-    for req in (ROOT / "requirements-build.txt").read_text().splitlines():
-        name, version = req.split("==")
-        pkg = distribution(name)
-        require(pkg.version == version, "Run pip install -r requirements-build.txt before freezing.")
-        for f in sorted(pkg.files or [], key=str):
-            if ".dist-info/" in str(f) and re.search(r"licen[cs]e|copying|notice", f.name, re.I):
-                files.append((f"{name} {version} / {f.name}", pkg.locate_file(f)))
-    return "\n\n".join(title + "\n\n" + path.read_text(encoding="utf-8", errors="replace")
-                       for title, path in files)
-
-
 def freeze(work, output):
-    require(sys.version_info[:2] == (3, 14), "Use CPython 3.14 x64 for the standalone converter.")
-    tmp = work / "freezer"
-    tmp.mkdir()
-    notices = tmp / "THIRD_PARTY.txt"
-    notices.write_text(app_licenses(), encoding="utf-8", newline="\n")
-    os.environ["SOURCE_DATE_EPOCH"] = "1797984000"
-    os.environ["PYTHONHASHSEED"] = "0"
-    os.environ["PYTHONNOUSERSITE"] = "1"
-    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    os.environ["PYINSTALLER_CONFIG_DIR"] = str(tmp / "cache")
-    run(tmp, sys.executable, "-B", "-m", "PyInstaller", "--onefile", "--name", APP,
-        "--noupx", "--console", "--hide-console", "hide-early", "--log-level", "WARN",
-        "--workpath", tmp / "work", "--specpath", tmp, "--distpath", output,
-        "--add-data", f"{notices}{os.pathsep}.", "--exclude-module", "pytest",
-        "--exclude-module", "matplotlib", "--exclude-module", "IPython",
-        ROOT / "tools/library/main.py")
+    sys.path.insert(0, str(ROOT))
+    import build_library
+    binary = build_library.freeze(ROOT, work, output)
+    require(binary == output / (APP + ".exe"), "Unexpected converter path.")
 
 
 def zip_to(path, entries):
     with zipfile.ZipFile(path, "x") as archive:
         for name, content in sorted(entries.items()):
-            info = zipfile.ZipInfo(name, (2026, 12, 24, 0, 0, 0))
+            info = zipfile.ZipInfo(name, (2026, 12, 28, 0, 0, 0))
             info.create_system, info.external_attr = 0, 0x20
             archive.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
@@ -153,11 +120,13 @@ def sources():
 def package(binaries, src, output):
     check_module(binaries)
     manual = {"plugins/" + k: (binaries / k).read_bytes() for k in BASE_FILES}
-    manual.update({k: src[k] for k in ("LICENSE", "NOTICE.md", "README.md", "ANIMATIONS.md",
+    manual.update({k: src[k] for k in ("LICENSE", "NOTICE.md", "README.md", "LEIA-ME.md", "ANIMATIONS.md",
                                        "CONTROLS.md", "third_party/vise/LICENSE")})
     zip_to(output / (STEM + "-Manual.zip"), manual)
     zip_to(output / (STEM + "-source.zip"), {STEM + "-source/" + k: v for k, v in src.items()})
-    require(len(list(output.iterdir())) == 4, "Wrong number of assets.")
+    require({p.name for p in output.iterdir()} ==
+            {STEM + "-Manual.zip", STEM + "-source.zip", STEM + "-Setup.exe", APP + ".exe"},
+            "Unexpected distribution files.")
     sums = "".join(sha(p.read_bytes()) + "  " + p.name + "\n" for p in sorted(output.iterdir()))
     (output / "SHA256SUMS.txt").write_bytes(sums.encode("ascii"))
     print(sums, end="")
@@ -175,6 +144,7 @@ def main():
     output = work / "release"
     output.mkdir()
     src = sources() if args.part == "all" else {}
+    freeze(work, output)
     if args.part in ("all", "setup"):
         binaries = args.binaries
         if not binaries:
@@ -182,8 +152,6 @@ def main():
             run(ROOT, "cmake", "--build", work / "native", "--config", "Release", "--parallel", "3")
             binaries = work / "native/Release"
         setup(binaries.resolve(), work, output)
-    if args.part in ("all", "animations"):
-        freeze(work, output)
     if args.part == "all":
         require(sources() == src, "Source changed during build.")
         package(binaries.resolve(), src, output)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AdultEnterprise VERSION 0.5.0 LANGUAGES C CXX)
+project(AdultEnterprise VERSION 0.6.0 LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     message(FATAL_ERROR "Use a separate build directory, e.g. -B out/build")
@@ -22,9 +22,18 @@ add_custom_command(
 )
 add_custom_target(vicehook_import DEPENDS "${vicehook_lib}")
 
+# Use the reviewed headers in a standalone checkout. A compatibility build
+# can point at the two public headers from a specific developer SDK.
+set(AE_GAMEUI_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vise" CACHE PATH
+    "Directory containing the matching vise.h and vise/game_ui.hpp")
+if(NOT EXISTS "${AE_GAMEUI_INCLUDE}/vise.h" OR NOT EXISTS "${AE_GAMEUI_INCLUDE}/vise/game_ui.hpp")
+    message(FATAL_ERROR "AE_GAMEUI_INCLUDE requires vise.h and vise/game_ui.hpp from one SDK")
+endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 add_library(ae_core STATIC src/ae/core/select.cpp src/ae/adapters/catalog.cpp)
 target_sources(ae_core PRIVATE src/ae/core/session.cpp)
+target_sources(ae_core PRIVATE src/ae/core/posture.cpp src/ae/core/activity.cpp)
+target_sources(ae_core PRIVATE src/ae/core/playlist.cpp)
 target_sources(ae_core PRIVATE src/ae/host/driver.cpp)
 target_sources(ae_core PRIVATE src/ae/core/director.cpp)
 target_include_directories(ae_core PUBLIC src include)
@@ -45,7 +54,7 @@ set_target_properties(AdultEnterprise PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 target_compile_features(AdultEnterprise PRIVATE cxx_std_20)
-target_compile_options(AdultEnterprise PRIVATE /utf-8 /EHa /W4)
+target_compile_options(AdultEnterprise PRIVATE /utf-8 /EHa /W4 /bigobj)
 # MSVC embeds path-dependent anonymous namespace identifiers in C++ type names.
 # Map the source root only for release builds on the toolset tested here.
 if(MSVC_VERSION GREATER_EQUAL 1944)
@@ -54,7 +63,7 @@ if(MSVC_VERSION GREATER_EQUAL 1944)
         "$<$<CONFIG:Release>:/pathmap:${CMAKE_CURRENT_SOURCE_DIR}=.>"
     )
 endif()
-target_include_directories(AdultEnterprise PRIVATE src sdk third_party/vise)
+target_include_directories(AdultEnterprise PRIVATE src sdk "${AE_GAMEUI_INCLUDE}")
 target_link_libraries(AdultEnterprise PRIVATE "${vicehook_lib}" user32 kernel32)
 target_link_options(AdultEnterprise PRIVATE /Brepro /INCREMENTAL:NO)
 

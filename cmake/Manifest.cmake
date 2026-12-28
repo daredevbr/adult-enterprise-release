@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 get_filename_component(dir "${ASI}" DIRECTORY)
 get_filename_component(module "${ASI}" NAME)
-if(NOT module STREQUAL "AdultEnterprise.asi" OR NOT VERSION STREQUAL "0.5.0")
+if(NOT module STREQUAL "AdultEnterprise.asi" OR NOT VERSION STREQUAL "0.6.0")
     message(FATAL_ERROR "Update the ABI and distribution contract together")
 endif()
 file(SHA256 "${ASI}" digest)
@@ -9,7 +9,7 @@ file(SHA256 "${HEADER}" sdk_digest)
 file(SHA256 "${ONLYGRAM}" phone_digest)
 file(READ "${ONLYGRAM}" phone)
 file(READ "${HEADER}" sdk)
-if(NOT sdk MATCHES "AE_RUNTIME_VERSION 0x000500u" OR NOT sdk MATCHES "AE_RUNTIME_MAJOR 2u" OR
+if(NOT sdk MATCHES "AE_RUNTIME_VERSION 0x000600u" OR NOT sdk MATCHES "AE_RUNTIME_MAJOR 2u" OR
    NOT phone MATCHES "AE_OG_MAJOR 1u" OR NOT phone MATCHES "AE_OG_ENTRY \"AdultEnterpriseGetOnlygram\"")
     message(FATAL_ERROR "SDK and provider versions diverged")
 endif()

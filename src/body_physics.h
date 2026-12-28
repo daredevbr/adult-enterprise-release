@@ -18,6 +18,9 @@
 //          frequency and greater gravity sag/travel; smaller tissue is firmer.
 //   - Same-frame guard (dt < 2 ms) re-applies cached local deltas without double-stepping across passes.
 //   - Included by skeleton_engine.h only (inside namespace ostim::skel, after math/qmath/ActorPoseSlot).
+// Adult Enterprise, 2026-12-23. Adapted pose dynamics from OStimGTA v5.0.0 (GPL-3.0-only).
+// Adult Enterprise, 2026-12-27. Visit-local breathing and post-event displacement.
+// See NOTICE.md for origin, modifications and attribution.
 #pragma once
 
 #include <algorithm>
@@ -60,6 +63,9 @@ struct BodyPhysicsRig {
 };
 
 struct BodyPhysNodeState {
+    float input[7]{};
+    float written[7]{};
+    bool applied{};
     float massPos[3]    = {};
     float massVel[3]    = {};
     float lastLocalT[3] = {};
@@ -69,15 +75,45 @@ struct BodyPhysNodeState {
 };
 
 struct BodyPhysicsState {
+    uint64_t binding{};
     std::atomic<uintptr_t> skelObj{0};
-    double                 lastSec = 0.0;
-    bool                   init    = false;
+    double                 lastSec       = 0.0;
+    float                  breathPhase   = 0.0f;
+    float                  spasmPhase    = 0.0f;
+    bool                   init          = false;
     BodyPhysNodeState      nodes[kPhysNodeCount];
 };
 
 inline BodyPhysicsState g_bodyPhysState[kMaxActors];
 
 namespace body_phys_detail {
+
+// Compose on the current sculpt and helper offsets. Some passes revisit the
+// same buffer without restoring every channel. Never add a delta to itself.
+inline bool compose(BodyPhysNodeState& node, const BodyPhysNodeRig& rig, float* dst, float weight) {
+    if (!std::isfinite(weight)) return false;
+    const float gain = std::clamp(weight, 0.f, 1.f);
+    for (int i=0; i<7; ++i) if (!std::isfinite(dst[i])) return false;
+    if (!node.applied || std::memcmp(dst, node.written, 4*sizeof(float)) != 0)
+        std::memcpy(node.input, dst, 4*sizeof(float));
+    if (!node.applied || std::memcmp(dst+4, node.written+4, 3*sizeof(float)) != 0)
+        std::memcpy(node.input+4, dst+4, 3*sizeof(float));
+    float pose[7]{};
+    std::memcpy(pose, node.input, sizeof(pose));
+    if (!rig.isAdditive && gain > 0.f) {
+        constexpr float neutral[4]{0,0,0,1};
+        float extra[4]{};
+        qmath::slerp(neutral, node.lastLocalQ, gain, extra);
+        math::qmul(node.input, extra, pose);
+        qmath::normalize(pose);
+    }
+    for (int i=0; i<3; ++i) pose[4+i] += gain*node.lastLocalT[i];
+    for (float v : pose) if (!std::isfinite(v)) return false;
+    std::memcpy(node.written, pose, sizeof(pose));
+    std::memcpy(dst, pose, sizeof(pose));
+    node.applied = gain > 0.f;
+    return true;
+}
 
 inline float softClamp(float v, float lo, float hi) {
     if (v >= 0.0f) {
@@ -166,6 +202,77 @@ inline NodeParams paramsForNode(int nodeIdx, bool isMale) {
     }
 }
 
+// Pure helper computing procedural breathing expansion & orgasm spasm velocity/displacement
+// for any soft-tissue node (0=BreastL, 1=BreastR, 2=ButtL, 3=ButtR, 4=BellyMid, 5=BellyLow, 6=Scrotum).
+struct VitalMotion {
+    float breathOutY = 0.0f;  // local outward (+Y) expansion (meters)
+    float breathUpX  = 0.0f;  // local upward (+X for breast/belly) lift (meters)
+    float spasmVelX  = 0.0f;  // parent-local velocity kick X (m/s)
+    float spasmVelY  = 0.0f;  // parent-local velocity kick Y (m/s)
+    float spasmVelZ  = 0.0f;  // parent-local velocity kick Z (m/s)
+};
+
+inline VitalMotion evalBreathingAndSpasm(int nodeIdx,
+                                         float breathPhase,
+                                         float spasmPhase,
+                                         float excitement01,
+                                         float stamina01,
+                                         bool isClimaxing,
+                                         bool isAfterglow,
+                                         float thrustImpulse) {
+    VitalMotion out{};
+    const float exc = std::clamp(excitement01, 0.0f, 1.0f);
+    const float fat = 1.0f - std::clamp(stamina01, 0.0f, 1.0f);
+
+    // Organic asymmetric breathing wave (inhale slightly quicker than exhale)
+    const float rawB = std::sin(breathPhase) + 0.18f * std::sin(2.0f * breathPhase - 0.6f);
+    const float bAmp = (0.35f + 0.65f * exc + 0.45f * fat) * (isAfterglow ? 1.25f : 1.0f);
+
+    if (nodeIdx == kPhysBellyMid || nodeIdx == kPhysBellyLow) {
+        const float bellyScale = (nodeIdx == kPhysBellyMid) ? 0.0052f : 0.0036f;
+        out.breathOutY = rawB * bellyScale * bAmp;
+        out.breathUpX  = rawB * (bellyScale * 0.25f) * bAmp;
+    } else if (nodeIdx == kPhysBreastL || nodeIdx == kPhysBreastR) {
+        // Subtle ribcage rise/fall coupled to breathing
+        out.breathOutY = rawB * 0.0030f * bAmp;
+        out.breathUpX  = rawB * 0.0038f * bAmp;
+    }
+
+    // Orgasm body tremors/shudders (multi-harmonic velocity impulses into spring mass)
+    if (isClimaxing || isAfterglow) {
+        const float sideSign = (nodeIdx == kPhysBreastR || nodeIdx == kPhysButtR) ? -1.0f : 1.0f;
+        const float env = isClimaxing ? 1.0f : 0.22f;
+        const float s1 = std::sin(spasmPhase);
+        const float s2 = std::sin(spasmPhase * 2.17f + sideSign * 0.8f);
+        const float pulse = (0.65f * s1 + 0.35f * s2) * env;
+        if (nodeIdx == kPhysBreastL || nodeIdx == kPhysBreastR) {
+            out.spasmVelX = pulse * 0.14f;
+            out.spasmVelY = pulse * 0.10f;
+            out.spasmVelZ = sideSign * s2 * 0.06f * env;
+        } else if (nodeIdx == kPhysButtL || nodeIdx == kPhysButtR) {
+            out.spasmVelX = pulse * 0.11f;
+            out.spasmVelY = -pulse * 0.09f;
+        } else if (nodeIdx == kPhysBellyMid || nodeIdx == kPhysBellyLow) {
+            out.spasmVelY = pulse * 0.08f;
+        }
+    }
+
+    // Coupled PPA deep-thrust impact impulse (transferred from penetrating partner into glutes/breasts/belly)
+    if (thrustImpulse > 0.01f) {
+        const float imp = std::clamp(thrustImpulse, 0.0f, 1.25f);
+        if (nodeIdx == kPhysButtL || nodeIdx == kPhysButtR) {
+            out.spasmVelY -= imp * 0.28f;  // outward shockwave (-Y is backward/outward on MH_Butt)
+            out.spasmVelX -= imp * 0.12f;
+        } else if (nodeIdx == kPhysBreastL || nodeIdx == kPhysBreastR) {
+            out.spasmVelX += imp * 0.22f;  // upward bounce
+            out.spasmVelY += imp * 0.14f;
+        } else if (nodeIdx == kPhysBellyMid || nodeIdx == kPhysBellyLow) {
+            out.spasmVelY += imp * 0.10f;
+        }
+    }
+    return out;
+}
+
 }  // namespace body_phys_detail
 
 // Runs on the pose thread right after the first guardedSkelUpdate(skelObj).
@@ -176,18 +283,41 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
                              uintptr_t skelObj,
                              uintptr_t buf,
                              int n,
-                             double nowSec) {
-    if (!g_enableBodyPhysics.load(std::memory_order_relaxed)) return false;
-    const float strength = std::clamp(g_bodyPhysicsStrength.load(std::memory_order_relaxed), 0.0f, 2.0f);
-    if (strength <= 0.01f) return false;
-    if (!actor.bodyPhys.anyActive || actorIdx < 0 || actorIdx >= kMaxActors) return false;
-
+                             double nowSec,
+                             float impact = 0.f) {
+    if (!actor.bodyPhys.anyActive || actorIdx < 0 || actorIdx >= kMaxActors ||
+        !actor.poseBinding || !skelObj || !buf || n <= 0 || !std::isfinite(nowSec)) return false;
     BodyPhysicsState& st = g_bodyPhysState[actorIdx];
+    const float strength = std::clamp(g_bodyPhysicsStrength.load(std::memory_order_relaxed), 0.f, 2.f);
+    if (!g_enableBodyPhysics.load(std::memory_order_relaxed) || !(strength > .01f)) {
+        // A render pass may reuse the last composed buffer. Withdraw only
+        // this visit's own transform, on this same binding and skeleton.
+        bool restored=false;
+        if (actor.facial.effects.active && st.init && st.binding==actor.poseBinding &&
+            st.skelObj.load(std::memory_order_acquire)==skelObj) {
+            for (int i=0;i<kPhysNodeCount;++i) {
+                const auto& rig=actor.bodyPhys.nodes[i];
+                auto& node=st.nodes[i];
+                if (!rig.active || !node.applied || rig.slot<0 || rig.slot>=n ||
+                    rig.parentSlot<0 || rig.parentSlot>=n) continue;
+                auto* dst=reinterpret_cast<float*>(buf+static_cast<size_t>(rig.slot)*48);
+                restored|=body_phys_detail::compose(node,rig,dst,0.f);
+            }
+        }
+        st.init = false;
+        return restored;
+    }
     const uintptr_t prevSkel = st.skelObj.load(std::memory_order_acquire);
-    const double dtRaw = (st.init && st.lastSec > 0.0) ? (nowSec - st.lastSec) : 0.0;
-    const bool fresh     = (!st.init || prevSkel != skelObj || dtRaw < 0.0 || dtRaw > 0.25);
-    const bool sameFrame = (!fresh && dtRaw < 0.002);
-    const float dtTotal  = sameFrame ? 0.0f : static_cast<float>(std::min(dtRaw, 0.05));
+    const double dtRaw = nowSec - st.lastSec;
+    const bool fresh = !st.init || st.binding != actor.poseBinding || prevSkel != skelObj ||
+        dtRaw < 0.0 || dtRaw > 0.25;
+    const bool sameFrame = !fresh && dtRaw < .002;
+    const float dtTotal = (fresh || sameFrame) ? 0.f : static_cast<float>(std::min(dtRaw, .1));
+    const float weight = 1.f - std::clamp(actor.exitWeight, 0.f, 1.f);
+    if (fresh) {
+        for (auto& node : st.nodes) node = {};
+        st.binding = actor.poseBinding;
+    }
 
     // World-down unit vector in ped object space (character -Z mapped via actor.qBasis).
     const float charDown[3] = {0.0f, 0.0f, -1.0f};
@@ -195,6 +325,31 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
     math::qrot(actor.qBasis, charDown, gWorldObj);
 
     const bool isMale = actor.penis.isMale;
+    const float exc01       = std::clamp(actor.facial.excitement01, 0.0f, 1.0f);
+    const float stam01      = std::clamp(actor.facial.stamina01, 0.0f, 1.0f);
+    const bool  isClimax    = actor.facial.isClimaxing;
+    const bool  isAfterglow = actor.facial.isAfterglow;
+
+    // Consume any coupled PPA deep-thrust impact impulse once per unique frame
+    const float thrustImpulse = (!sameFrame && !fresh && std::isfinite(impact))
+        ? std::clamp(impact, 0.f, 1.5f) : 0.f;
+
+    if (fresh) {
+        st.breathPhase = static_cast<float>(actorIdx) * 1.37f;
+        st.spasmPhase  = static_cast<float>(actorIdx) * 2.11f;
+    } else if (dtTotal > 1e-5f) {
+        const float fatigue = 1.0f - stam01;
+        const float breathHz = isAfterglow ? (0.36f + 0.18f * fatigue)
+                             : isClimax    ? 1.15f
+                                           : (0.28f + 0.38f * exc01 + 0.20f * fatigue);
+        st.breathPhase += dtTotal * breathHz * 6.283185307f;
+        if (st.breathPhase > 628.31853f) st.breathPhase -= 628.31853f;
+
+        const float spasmHz = isClimax ? 3.85f : 2.10f;
+        st.spasmPhase += dtTotal * spasmHz * 6.283185307f;
+        if (st.spasmPhase > 628.31853f) st.spasmPhase -= 628.31853f;
+    }
+
     bool anyModified = false;
 
     for (int i = 0; i < kPhysNodeCount; ++i) {
@@ -204,30 +359,16 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
 
         // Skip female-only breasts on males, and male-only scrotum on females.
         if (isMale && (i == kPhysBreastL || i == kPhysBreastR)) continue;
-        if (!isMale && i == kPhysScrotum) continue;
+        if (i == kPhysScrotum && (!isMale || !actor.facial.lowerUndressed)) continue;
 
         float* dst = reinterpret_cast<float*>(buf + static_cast<size_t>(rig.slot) * 48);
         BodyPhysNodeState& ns = st.nodes[i];
 
         if (sameFrame && ns.hasCached) {
-            if (rig.isAdditive) {
-                dst[4] += ns.lastLocalT[0];
-                dst[5] += ns.lastLocalT[1];
-                dst[6] += ns.lastLocalT[2];
-            } else {
-                float qOut[4];
-                math::qmul(rig.bindLocalQ, ns.lastLocalQ, qOut);
-                qmath::normalize(qOut);
-                dst[0] = qOut[0]; dst[1] = qOut[1]; dst[2] = qOut[2]; dst[3] = qOut[3];
-                dst[4] = rig.bindLocalT[0] + ns.lastLocalT[0];
-                dst[5] = rig.bindLocalT[1] + ns.lastLocalT[1];
-                dst[6] = rig.bindLocalT[2] + ns.lastLocalT[2];
-            }
-            anyModified = true;
+            anyModified |= body_phys_detail::compose(ns, rig, dst, weight);
             continue;
         }
 
-        // Read current-frame parent object-space transform from the post-SkelUpdate object array.
         const float* parObj = reinterpret_cast<const float*>(buf + static_cast<size_t>(n + 1 + rig.parentSlot) * 48);
         if (!std::isfinite(parObj[0] + parObj[1] + parObj[2] + parObj[3] + parObj[4] + parObj[5] + parObj[6])) {
             continue;
@@ -281,6 +422,26 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         math::qrot(parQ, gravOffLocal, gravOffObj);
         const float targetPos[3] = {comObj[0] + gravOffObj[0], comObj[1] + gravOffObj[1], comObj[2] + gravOffObj[2]};
 
+        // Procedural breathing offset + climax shudder / thrust impact velocity impulses
+        body_phys_detail::VitalMotion vm{};
+        {
+            vm = body_phys_detail::evalBreathingAndSpasm(
+                i, st.breathPhase, st.spasmPhase, exc01, stam01, isClimax, isAfterglow, thrustImpulse);
+            if (actor.facial.effects.active && !actor.facial.effects.breathing)
+                vm.breathUpX=vm.breathOutY=0.f;
+            if (dtTotal > 1e-5f && (vm.spasmVelX != 0.0f || vm.spasmVelY != 0.0f || vm.spasmVelZ != 0.0f)) {
+                const float kickLocal[3] = {vm.spasmVelX, vm.spasmVelY, vm.spasmVelZ};
+                float kickObj[3];
+                math::qrot(parQ, kickLocal, kickObj);
+                const float kickGain = std::min(strength, 1.5f);
+                // Continuous spasms scale with dt; one-shot thrust impulse injects direct velocity step
+                const float kScale = (thrustImpulse > 0.01f) ? (0.45f * kickGain) : (dtTotal * 4.5f * kickGain);
+                ns.massVel[0] += kickObj[0] * kScale;
+                ns.massVel[1] += kickObj[1] * kScale;
+                ns.massVel[2] += kickObj[2] * kScale;
+            }
+        }
+
         // Teleport / stage-transition / first-frame guard.
         const float jumpDx = targetPos[0] - ns.massPos[0];
         const float jumpDy = targetPos[1] - ns.massPos[1];
@@ -297,7 +458,7 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         } else if (dtTotal > 1e-5f) {
             // Sub-stepped semi-implicit Euler for unconditional stability at any framerate (30..240+ FPS).
             constexpr float kMaxStep = 1.0f / 120.0f;
-            const int steps = std::clamp(static_cast<int>(std::ceil(dtTotal / kMaxStep)), 1, 6);
+            const int steps = std::clamp(static_cast<int>(std::ceil(dtTotal / kMaxStep)), 1, 12);
             const float h = dtTotal / static_cast<float>(steps);
             for (int s = 0; s < steps; ++s) {
                 const float ax = kSpring * (targetPos[0] - ns.massPos[0]) - cDamp * ns.massVel[0];
@@ -340,12 +501,14 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         if (!std::isfinite(dispLocal[0] + dispLocal[1] + dispLocal[2])) continue;
 
         const float limScale = std::min(1.35f, 0.75f + 0.25f * strength) * morphAmp;
-        const float dx = body_phys_detail::softClamp(dispLocal[0], p.minX * limScale, p.maxX * limScale);
-        const float dy = body_phys_detail::softClamp(dispLocal[1], p.minY * limScale, p.maxY * limScale);
+        const float dx = body_phys_detail::softClamp(dispLocal[0] + vm.breathUpX * strength,  p.minX * limScale, p.maxX * limScale);
+        const float dy = body_phys_detail::softClamp(dispLocal[1] + vm.breathOutY * strength, p.minY * limScale, p.maxY * limScale);
         const float dz = body_phys_detail::softClamp(dispLocal[2], p.minZ * limScale, p.maxZ * limScale);
 
         ns.lastLocalT[0] = dx * p.transShare;
         ns.lastLocalT[1] = dy * p.transShare;
+        if (!isMale && (i==kPhysBellyMid || i==kPhysBellyLow))
+            ns.lastLocalT[1]+=actor.facial.effects.outward(i==kPhysBellyLow);
         ns.lastLocalT[2] = dz * p.transShare;
 
         if (p.rotLever > 1e-4f) {
@@ -362,20 +525,7 @@ inline bool applyBodyPhysics(const ActorSlotT& actor,
         }
         ns.hasCached = true;
 
-        if (rig.isAdditive) {
-            dst[4] += ns.lastLocalT[0];
-            dst[5] += ns.lastLocalT[1];
-            dst[6] += ns.lastLocalT[2];
-        } else {
-            float qOut[4];
-            math::qmul(rig.bindLocalQ, ns.lastLocalQ, qOut);
-            qmath::normalize(qOut);
-            dst[0] = qOut[0]; dst[1] = qOut[1]; dst[2] = qOut[2]; dst[3] = qOut[3];
-            dst[4] = rig.bindLocalT[0] + ns.lastLocalT[0];
-            dst[5] = rig.bindLocalT[1] + ns.lastLocalT[1];
-            dst[6] = rig.bindLocalT[2] + ns.lastLocalT[2];
-        }
-        anyModified = true;
+        anyModified |= body_phys_detail::compose(ns, rig, dst, weight);
     }
 
     if (fresh) {

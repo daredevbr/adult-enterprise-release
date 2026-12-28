@@ -45,6 +45,34 @@ bool Space::arrived(const AePlace& p,const Body& a,const Body& b) {
     };
     return valid(a) && valid(b);
 }
+U32 Space::danceFloor(const AePlace& p,const Body& a,const Body& b,std::span<const Body> crowd) {
+    // The standing roots stay in place. Keep a clear strip between them,
+    // including its ends, even when a visitor is on the other side of a room seam.
+    constexpr float margin=.55f;
+    auto fits=[&](const Body& person) {
+        const auto at=person.pose.at;
+        return person.eligible && person.visible && std::isfinite(person.pose.yaw) &&
+               person.room==p.roomKey && inside(p,at) && nearPoint(at,p.anchor.at,1.6f,.35f) &&
+               at.z>=p.floorZ && at.z-p.floorZ<=1.4f &&
+               at.x>=p.low.x+margin && at.x<=p.high.x-margin &&
+               at.y>=p.low.y+margin && at.y<=p.high.y-margin;
+    };
+    if (!p.id || !p.bounded || !p.roomKey || !fits(a) || !fits(b)) return AE_WORLD_BLOCKED;
+    const auto from=a.pose.at,to=b.pose.at;
+    const auto dx=to.x-from.x,dy=to.y-from.y;
+    const auto d2=dx*dx+dy*dy;
+    if (!(d2>=.65f*.65f && d2<=1.6f*1.6f) || std::abs(to.z-from.z)>.25f) return AE_WORLD_BLOCKED;
+    for (const auto& body:crowd) {
+        if (sameRef(body.who,a.who) || sameRef(body.who,b.who)) return AE_WORLD_BLOCKED;
+        const auto v=body.pose.at;
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return AE_WORLD_BLOCKED;
+        const auto t=std::clamp(((v.x-from.x)*dx+(v.y-from.y)*dy)/d2,0.f,1.f);
+        const auto x=v.x-(from.x+t*dx),y=v.y-(from.y+t*dy);
+        if (std::abs(v.z-(from.z+t*(to.z-from.z)))<=1.25f && x*x+y*y<.95f*.95f)
+            return AE_OCCUPIED;
+    }
+    return AE_NONE;
+}
 AePose Space::lead(const AePlace& p,const AeStep& step) {
     return {offset(p.anchor,step.right,step.forward,step.dz),p.anchor.yaw+step.turn};
 }
@@ -74,6 +102,7 @@ AePose Space::floor(const AePlace& p) {
 PlaceUse Space::use(const Plan& plan,const AePlace& p,AePoint player,std::span<const Body> crowd,bool active) {
     PlaceUse result{p.id,{}};
     auto block=[](Obstacle why){ return PlaceUse{0,{},why}; };
+    if (plan.req.kind==AE_PAIR_DANCE) return block(Obstacle::Unsafe); // requires both roots
     if (plan.req.kind==AE_FLOOR)
         return nearPoint(player,p.anchor.at,active?5.f:1.5f) ? result : PlaceUse{};
     if (plan.req.kind==AE_EXTRA && p.bounded &&

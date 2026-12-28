@@ -9,7 +9,9 @@ using static AdultEnterprise.Setup.Check;
 [assembly: AssemblyTitle("Adult Enterprise")]
 [assembly: AssemblyProduct("Adult Enterprise")]
 
-[assembly: AssemblyDescription("Portable setup • Player edition")]
+[assembly: AssemblyDescription("Gerenciador portátil • Edição do jogador")]
+
+
 
 [assembly: AssemblyVersion(AdultEnterprise.Setup.Build.Version)]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
@@ -20,12 +22,18 @@ namespace AdultEnterprise.Setup
     {
         internal string Operation, Root, Base, Confirmation, CheckedRoot;
         internal bool Full, Copy;
+#if AE_BASE
+        internal string EmptyConfirmation, Runtime;
+#endif
 
         internal static Request Parse(string[] args)
         {
             var seen = new HashSet<string>();
             var request = new Request { Operation = args[0] };
             bool adoption = request.Operation == "adopt";
+#if AE_BASE
+            adoption |= request.Operation == "install";
+#endif
             Require(adoption || request.Operation == "verify" || request.Operation == "rollback" ||
                     request.Operation == "inspect", "invalid_arguments");
             for (int i = 1; i < args.Length; ++i)
@@ -40,6 +48,8 @@ namespace AdultEnterprise.Setup
                                 Regex.IsMatch(args[i], @"\A[0-9a-f]{64}\z"), "invalid_arguments");
                         request.Confirmation = args[i];
                         break;
+
+
 
                     case "--root":
                         Require(++i < args.Length && !args[i].StartsWith("--", StringComparison.Ordinal),
@@ -67,6 +77,8 @@ namespace AdultEnterprise.Setup
             Require((!adoption && request.Operation != "rollback") || request.Confirmation != null,
                     "confirmation_required");
 
+
+
             return request;
         }
     }
@@ -75,6 +87,9 @@ namespace AdultEnterprise.Setup
     {
 
         internal const bool Isolated = false;
+
+
+
 
         internal static string Error(Exception ex)
         {
@@ -85,13 +100,17 @@ namespace AdultEnterprise.Setup
             return "operation_failed";
         }
 
-        internal static string Notices()
+        internal static Map Execute(Request request, Action<string> progress = null,
+                                    System.Threading.CancellationToken cancel = default)
         {
-            var text = new System.Text.StringBuilder();
-            foreach (var name in new[] { "NOTICE.md", "LICENSE", "THIRD_PARTY.txt" })
-                using (var file = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
-                using (var reader = new StreamReader(file)) text.AppendLine(reader.ReadToEnd());
-            return text.ToString().Replace("\r\n", "\n").Replace("\n", "\r\n");
+            var result = Transaction.Run(request, progress);
+#if AE_BASE
+            // The Library obtains its own AE/WI/TMHT locks. Release the Player's
+            // locks first and bind both steps to the destination we just checked.
+            if (request.EmptyConfirmation != null)
+                return FirstLibrary.Complete(request, result, progress, cancel);
+#endif
+            return result;
         }
 
         [STAThread]
@@ -102,11 +121,6 @@ namespace AdultEnterprise.Setup
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             try
             {
-                if (args.Length == 1 && args[0] == "--license")
-                {
-                    Console.WriteLine(Notices());
-                    return 0;
-                }
                 if (args.Length == 0)
                 {
                     Window.Start();
@@ -115,20 +129,35 @@ namespace AdultEnterprise.Setup
                 if (args.Length == 1 && args[0] == "--help")
                 {
 
-                    Console.WriteLine("Adult Enterprise " + Build.Version + "  |  Windows x64  |  LARP Player edition");
-                    Console.WriteLine("AdultEnterprise-" + Build.Version + "-Setup.exe --version | --license");
-                    Console.WriteLine("  inspect  --root <folder>");
-                    Console.WriteLine("  adopt    --root <folder> --confirm <confirmation> [--base-sha256 <hash>] [--copy-content]");
-                    Console.WriteLine("  verify   --root <folder> --full");
-                    Console.WriteLine("  rollback --root <folder> --confirm <confirmation>");
-                    Console.WriteLine("Check the folder, previous module and action in inspect before using confirmation.");
+                    Console.WriteLine("Adult Enterprise " + Build.Version + "  |  Windows x64  |  LARP / VODKA  |  Jogador / Player");
+                    Console.WriteLine("Recomendamos VISE 1.1.0 ou mais recente. Outras versões podem não funcionar.");
+                    Console.WriteLine("We recommend VISE 1.1.0 or later. Other versions may not work.");
+                    Console.WriteLine("AdultEnterprise-0.6.0-Setup.exe --version");
+                    Console.WriteLine("  inspect  --root <pasta/folder>");
+#if AE_BASE
+                    Console.WriteLine("  install  --root <pasta/folder> --confirm <installConfirmation> [--base-sha256 <hash>] [--copy-content]");
+                    Console.WriteLine("    Instalar e baixar a base OStim do GitHub se faltar. Repita com nova leitura para tentar de novo.");
+                    Console.WriteLine("    Install and download the OStim base from GitHub if missing. Rescan to retry. 'adopt' stays offline.");
+#endif
+                    Console.WriteLine("  adopt    --root <pasta/folder> --confirm <confirmation> [--base-sha256 <hash>] [--copy-content]");
+                    Console.WriteLine("  verify   --root <pasta/folder> [--full]");
+                    Console.WriteLine("  rollback --root <pasta/folder> --confirm <confirmation>");
+                    Console.WriteLine("Confira a pasta, a base e a ação em inspect antes de usar confirmation.");
+                    Console.WriteLine("Review the folder, previous module and action in inspect before using confirmation.");
+
+
+
+
+
+
+
 
                     return 0;
                 }
                 Map result = args.Length == 1 && args[0] == "--version"
-                    ? Package.Identity() : Transaction.Run(Request.Parse(args));
+                    ? Package.Identity() : Execute(Request.Parse(args));
                 Console.WriteLine(Json.Encode(result));
-                return 0;
+                return result.Get("baseError") == null ? 0 : 2;
             }
             catch (Exception ex)
             {

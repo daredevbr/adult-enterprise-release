@@ -23,9 +23,9 @@ bool replacePreference(Rename rename) {
 
 // Write next to the destination. Never open the player's last good file for
 // truncation. Only clean the scratch directory exclusively created here.
-template<class Writer>
+template<class Writer,class Current>
 bool writePreferenceFile(const std::filesystem::path& path,Writer write,
-                         std::ios::openmode mode=std::ios::out) {
+                         std::ios::openmode mode,Current current) {
     namespace fs=std::filesystem;
     if (path.empty() || !path.has_filename()) return false;
     auto folder=path;
@@ -47,8 +47,15 @@ bool writePreferenceFile(const std::filesystem::path& path,Writer write,
     output.close();
     if (!output) return false;
     return replacePreference([&] {
+        if (!current()) return std::make_error_code(std::errc::operation_canceled);
         fs::rename(scratch.file,path,ec);
         return ec;
     });
+}
+
+template<class Writer>
+bool writePreferenceFile(const std::filesystem::path& path,Writer write,
+                         std::ios::openmode mode=std::ios::out) {
+    return writePreferenceFile(path,write,mode,[]{ return true; });
 }
 }

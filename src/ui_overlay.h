@@ -1,4 +1,5 @@
 // src/ui_overlay.h — Decoupled OStimGTA ViceHook 2D Overlay UI (Russian + English).
+// Adult Enterprise, 2026-12-24. Present per-actor pose controls and compatible scenes.
 //
 // Threading & Architecture Contract:
 //   - scriptMain fiber produces `UiViewState` snapshots via `UiOverlay::setViewState(...)`
@@ -30,6 +31,16 @@
 #include <vector>
 
 #include "appearance_config.h"
+#include "ae/game/scene_layout.hpp"
+#include "ae/game/list_view.hpp"
+#include "ae/game/studio.hpp"
+#include "ae/game/placement.hpp"
+#include "ae/game/navigation.hpp"
+#include "ae/game/effects.hpp"
+#include "ae/game/scene_bindings.hpp"
+#include "ae/game/voice_sheet.hpp"
+#include "ae/runtime/wardrobe.hpp"
+#include "ae/core/meter.hpp"
 #include "config.h"
 #include "i18n.h"
 #include "main.h"
@@ -80,6 +91,8 @@ enum class UiPanel : uint8_t {
     KEYBINDS_MENU,
     APPEARANCE_MENU,
     ACTORS_MENU,
+    PLAYLIST_MENU,
+    STUDIO_MENU,
 };
 
 enum class SceneCategory : uint8_t {
@@ -168,12 +181,7 @@ struct ActorHudView {
     MaleAppearance   maleApp{};
 };
 
-struct NavItemView {
-    std::string destinationId;          // Target OStim scene ID
-    std::string label;                  // Translated description
-    std::string iconPath;               // e.g. "OStim/symbols/gender_mf"
-    bool        isTransition = false;
-};
+using NavItemView=ae::game::Choice;
 
 struct SceneEntryView {
     std::string   sceneId;
@@ -272,6 +280,12 @@ struct KeyHintLabels {
 };
 
 struct UiViewState {
+    ae::game::studio::State studio{};
+    ae::game::effects::State effects{};
+    ae::game::VoiceSheet voices{};
+    ae::game::bindings::Settings bindings{};
+    ae::game::placement::State placement{};
+    std::vector<ae::runtime::EnsembleView> outfits;
     // Asset root for IconCache
     std::string dataDir;
 
@@ -292,7 +306,9 @@ struct UiViewState {
     int         rolePermIndex    = 0;
     int         rolePermTotal    = 1;
     float       speedMultiplier  = 1.0f;
+    ae::core::MeterRate meter;
     bool        autoModeActive   = false;
+    bool        adaptiveRate{},manualRate{};
     bool        freeCamActive    = false;
     bool        actorsUndressed  = false;
     bool        hudVisible       = true;
@@ -310,6 +326,23 @@ struct UiViewState {
 
     // Outbound navigation items for current scene
     std::vector<NavItemView>       navItems;
+    std::shared_ptr<const ae::game::Choices> choices;
+    std::shared_ptr<const ae::game::SceneLayout> layout;
+    struct StudioSelection { int section{},tab{},actor{},channel{},step{1}; } tools;
+    void layoutForPage() {
+        if (!studio.serial || !choices || choices->actors.empty()) { layout.reset(); return; }
+        layout=std::make_shared<ae::game::SceneLayout>(*choices,choicePage,scopedCatalog,bool(playlists),studio.serial!=0);
+    }
+    ae::game::lists::Snapshot playlists;
+    int listDetail=-1;
+    bool addingToList{};
+    size_t choicePage{};
+    const ae::game::Rows& sceneRows() const {
+        return choices ? choices->pages.at(choicePage).rows : navItems;
+    }
+    int pinned() const {
+        return choices && !choicePage ? int(choices->pins) : 0;
+    }
 
     // Scene browser catalog & pack list (shared immutable pointers — zero per-frame deep copies/allocs!)
     std::shared_ptr<const std::vector<SceneEntryView>> allScenes;
@@ -393,6 +426,15 @@ enum class UiCommandType : uint8_t {
     RESTORE_PLAYER_TO_SCENE,
     RENAME_SAVED_CHARACTER,     // intValue = savedCharIdx, strArg = new name
     DELETE_SAVED_CHARACTER,     // intValue = savedCharIdx
+    METER_ADJUST,               // -1 / +1 change rate, 0 toggles pause
+    PLAYLIST,
+    STUDIO, EFFECTS, ENSEMBLE, PLACEMENT, VOICE, BIND,
+    SPEED_SELECT,
+    CAMERA_SELECT,
+    FAVORITE_TOGGLE,
+    SCENE_PART,      // One adjacent, revalidated part with the same cast and support.
+    FAVORITE_PLAY,   // intArg = index in the published favorites snapshot
+    FAVORITE_REMOVE, // intArg = index including unavailable entries
 };
 
 struct UiCommand {
@@ -408,6 +450,12 @@ struct UiCommand {
     FemaleAppearance femApp{};
     MaleAppearance   maleApp{};
     uint64_t         ownerTicket = 0;
+    std::shared_ptr<const ae::game::Choices> fromChoices,studioSource;
+    ae::game::lists::Snapshot fromList;
+    ae::game::lists::Command listCommand;
+    uint64_t studioSerial{};
+    uint64_t voiceRevision{};
+    bool poseOnly{};
 };
 
 // ============================================================================
@@ -545,10 +593,55 @@ public:
         const bool catalogChanged=view_.allScenes!=st.allScenes;
         const bool sameScope=st.catalogBase && st.catalogBase==view_.catalogBase;
         const bool wasActive = view_.sceneActive;
-        const std::string prevSceneId = view_.sceneId;
+        const bool sameStudio=wasActive && st.sceneActive && st.studio.serial &&
+            view_.studio.serial==st.studio.serial && view_.scopedCatalog==st.scopedCatalog &&
+            view_.actorCount==st.actorCount;
+        const bool newStudio=(view_.studio.serial || st.studio.serial) && !sameStudio;
+        if (!sameStudio) sceneFocus_.reset();
+        if (panel_==UiPanel::STUDIO_MENU && (!st.sceneActive || !st.studio.serial ||
+            view_.studio.serial!=st.studio.serial))
+            setPanelLocked(st.sceneActive ? UiPanel::SCENE_MENU : UiPanel::NONE);
+        const bool changedChoices=view_.choices!=st.choices;
+        // Only a favorites-only refresh may keep this submenu. Never reuse
+        // a row index after a catalog, ticket, participant or origin change.
+        const bool keepFavorites=changedChoices && !newStudio && panel_==UiPanel::SCENE_MENU && st.choices &&
+            view_.choices && view_.choicePage && view_.sceneId==st.sceneId && !choiceStack_.empty() &&
+            (view_.choicePage==view_.choices->favoritePage || view_.choicePage==view_.choices->managePage) &&
+            st.choices->favoriteRefresh.lock()==view_.choices;
+        const bool keepPackage=changedChoices && !newStudio && panel_==UiPanel::SCENE_MENU && st.choices &&
+            view_.choices && view_.choicePage && view_.sceneId==st.sceneId && !choiceStack_.empty() &&
+            st.choices->favoriteRefresh.lock()==view_.choices && view_.choicePage<st.choices->pages.size() &&
+            st.choices->pages.at(view_.choicePage).title==view_.choices->pages.at(view_.choicePage).title;
+        if (keepFavorites || keepPackage) {
+            choiceStack_.resize(1);
+            st.choicePage=keepFavorites?st.choices->favoritePage:view_.choicePage;
+        } else if (changedChoices || newStudio) {
+            choiceStack_.clear();
+            st.choicePage=0;
+        }
+        else if (st.choices) st.choicePage=view_.choicePage;
+        if (st.sceneActive && wasActive && view_.playlists && st.playlists) {
+            st.addingToList=view_.addingToList && panel_==UiPanel::SEARCH_MENU;
+            if (st.playlists->slot==view_.playlists->slot && !st.playlists->playing &&
+                size_t(view_.listDetail)<st.playlists->lines.size()) st.listDetail=view_.listDetail;
+        } else if (panel_==UiPanel::PLAYLIST_MENU || view_.addingToList) {
+            setPanelLocked(st.sceneActive ? UiPanel::SCENE_MENU : UiPanel::NONE);
+        }
+        const bool refreshRoot=panel_==UiPanel::SCENE_MENU && !keepPackage && !keepFavorites &&
+            (newStudio || changedChoices || view_.sceneId!=st.sceneId ||
+             (sameStudio && bool(st.playlists)!=bool(view_.playlists)));
+        if (refreshRoot && sameStudio) rememberSceneLocked();
         const size_t prevPresetCount = view_.appearancePresets.size();
         const size_t prevSavedCount  = view_.savedChars.size();
+        if (!changedChoices && st.choicePage==view_.choicePage && st.scopedCatalog==view_.scopedCatalog &&
+            bool(st.playlists)==bool(view_.playlists) && bool(st.studio.serial)==bool(view_.studio.serial))
+            st.layout=view_.layout;
+        else st.layoutForPage();
+        if (view_.studio.serial==st.studio.serial) st.tools=view_.tools;
+        if (sameStudio && panel_==UiPanel::STUDIO_MENU) restoreVoiceFocusLocked(st);
         view_ = std::move(st);
+        if (panel_==UiPanel::PLAYLIST_MENU && view_.playlists)
+            clampScroll(cursor_,scroll_,listRows(view_));
         // Auto-transition panels cleanly when a scene starts or ends
         if (!wasActive && view_.sceneActive) {
             if (!view_.autoModeActive) {
@@ -575,12 +668,11 @@ public:
                 setRenamingSavedLocked(false);
                 panel_ = UiPanel::NONE;
             }
-        } else if (wasActive && view_.sceneActive && panel_ == UiPanel::SCENE_MENU &&
-                   prevSceneId != view_.sceneId) {
-            // Reset SCENE_MENU cursor/scroll cleanly to top when switching to a new scene
-            cursor_ = 0;
-            scroll_ = 0;
+        } else if (wasActive && view_.sceneActive && refreshRoot) {
+            cursor_=scroll_=0;
+            restoreSceneLocked();
         }
+        if (panel_==UiPanel::SCENE_MENU && view_.layout) view_.layout->clamp(cursor_,scroll_);
         if (catalogChanged && sameScope) {
             // Row indices may have changed. Keep the user's filters, never an
             // expansion from the previous list pointing at another sequence.
@@ -693,6 +785,7 @@ public:
 
 
 
+
     bool isMenuOpen() const {
         std::lock_guard<std::mutex> lk(stateMtx_);
         return panel_ != UiPanel::NONE && panel_ != UiPanel::HUD_ONLY;
@@ -758,6 +851,8 @@ public:
         std::lock_guard<std::mutex> lk(stateMtx_);
         if (panel_ == UiPanel::NONE || panel_ == UiPanel::HUD_ONLY) return false;
 
+        leftLayout_.reset();
+        interruptPadLocked();
         // ---- Active text-typing mode inside SEARCH_MENU ----
         if (panel_ == UiPanel::SEARCH_MENU && searchTyping_) {
             handleSearchTypingKeyLocked(vk);
@@ -770,10 +865,16 @@ public:
             return true;  // Always swallow all keys while renaming
         }
 
+        if (panel_==UiPanel::SCENE_MENU && view_.layout && compactShortcutLocked(vk)) return true;
+        if (panel_==UiPanel::STUDIO_MENU && view_.layout && studioShortcutLocked(vk)) return true;
         const bool isNavUp    = (vk == VK_UP    || vk == VK_GAMEPAD_DPAD_UP);
         const bool isNavDown  = (vk == VK_DOWN  || vk == VK_GAMEPAD_DPAD_DOWN);
-        const bool isNavLeft  = (vk == VK_LEFT  || vk == VK_GAMEPAD_DPAD_LEFT);
-        const bool isNavRight = (vk == VK_RIGHT || vk == VK_GAMEPAD_DPAD_RIGHT);
+        // The Extra reserves a held D-pad left for exit. Shoulders are
+        // interchangeable with arrows only inside the two-person pose grid.
+        const bool pair=panel_==UiPanel::SCENE_MENU && cursor_<view_.pinned() &&
+                        view_.choices->actors.size()==2;
+        const bool isNavLeft  = vk==VK_LEFT || vk==VK_GAMEPAD_DPAD_LEFT || (pair && vk==VK_GAMEPAD_LEFT_SHOULDER);
+        const bool isNavRight = vk==VK_RIGHT || vk==VK_GAMEPAD_DPAD_RIGHT || (pair && vk==VK_GAMEPAD_RIGHT_SHOULDER);
         const bool isSelect   = (vk == VK_RETURN || vk == VK_SPACE || vk == VK_GAMEPAD_A);
         const bool isBack     = (vk == VK_ESCAPE || vk == VK_BACK || vk == VK_GAMEPAD_B);
 
@@ -824,7 +925,17 @@ public:
             return false;
         }
 
+        if (panel_==UiPanel::STUDIO_MENU) {
+            if (view_.layout) handleToolsLocked(isNavUp,isNavDown,isNavLeft,isNavRight,isSelect,isBack);
+            else handleStudioLocked(isNavUp,isNavDown,isNavLeft,isNavRight,isSelect,isBack);
+            return true;
+        }
         if (isBack) {
+            if (panel_==UiPanel::SCENE_MENU && backChoiceLocked()) return true;
+            if (panel_==UiPanel::PLAYLIST_MENU || view_.addingToList) {
+                backListLocked();
+                return true;
+            }
             if (panel_ == UiPanel::ALIGN_MENU || panel_ == UiPanel::SEARCH_MENU ||
                 panel_ == UiPanel::FURNITURE_MENU || panel_ == UiPanel::SETTINGS_MENU ||
                 panel_ == UiPanel::KEYBINDS_MENU || panel_ == UiPanel::APPEARANCE_MENU ||
@@ -843,6 +954,9 @@ public:
                 break;
             case UiPanel::SCENE_MENU:
                 handleSceneMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect);
+                break;
+            case UiPanel::PLAYLIST_MENU:
+                handleListLocked(isNavUp,isNavDown,isNavLeft,isNavRight,isSelect);
                 break;
             case UiPanel::ALIGN_MENU:
                 handleAlignMenuInputLocked(isNavUp, isNavDown, isNavLeft, isNavRight, isSelect);
@@ -894,6 +1008,36 @@ public:
         return true;
     }
 
+    #include "ae/game/navigation.inl"
+
+    bool sceneRoot() const {
+        std::lock_guard<std::mutex> lock(stateMtx_);
+        return panel_==UiPanel::SCENE_MENU && view_.layout && !view_.choicePage;
+    }
+    bool wardrobeOpen() const {
+        std::lock_guard<std::mutex> lock(stateMtx_);
+        return panel_==UiPanel::STUDIO_MENU && view_.tools.section==1;
+    }
+    // A one-second hold may already end the scene. On release, a
+    // shorter tap may move to a neighbouring cell, but never change a value,
+    // move back a page or trigger an action. Discard it on any context change.
+    void extraLeft(bool down,bool tap,uint16_t direction=4) {
+        std::lock_guard<std::mutex> lock(stateMtx_);
+        if (down) {
+            leftLayout_.reset();
+            if (panel_!=UiPanel::SCENE_MENU || !view_.layout) return;
+            leftLayout_=view_.layout;
+            leftCell_=cursor_;
+        } else {
+            auto layout=leftLayout_.lock();
+            leftLayout_.reset();
+            if (!tap || !layout || layout!=view_.layout || panel_!=UiPanel::SCENE_MENU ||
+                cursor_!=leftCell_) return;
+            if (direction==4 || direction==8 || direction==2)
+                layout->move(cursor_,scroll_,direction==4?-1:direction==8?1:0,direction==2?1:0);
+        }
+    }
+
     // ---- uiScriptMain-side Renderer (ZERO native calls!) ----
     // Returns true while any menu, active scene HUD, or status banner needs per-frame rendering;
     // returns false when completely idle so uiScriptMain can sleep cooperatively (WAIT(25)).
@@ -924,6 +1068,7 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(stateMtx_);
+            if (panel_==UiPanel::STUDIO_MENU && cleanView_) return true;
             const bool hasBanner = (!view_.statusBanner.empty() && nowMs < view_.statusBannerUntilMs);
             if (panel_ == UiPanel::NONE && !hasBanner) {
                 return view_.sceneActive;  // Zero allocations & zero copies while idle!
@@ -971,7 +1116,7 @@ public:
         }
 
         // Always draw OStim Excitement HUD & hotkey strip while scene is active and HUD visible
-        if (st.sceneActive && st.hudVisible && curPanel != UiPanel::NONE) {
+        if (st.sceneActive && st.hudVisible && curPanel != UiPanel::NONE && curPanel!=UiPanel::STUDIO_MENU) {
             if (st.settings.showExcitementBars) {
                 drawExcitementHud(st, nowMs);
             }
@@ -987,6 +1132,12 @@ public:
                 break;
             case UiPanel::SCENE_MENU:
                 drawSceneMenu(st, cursor, scroll);
+                break;
+            case UiPanel::STUDIO_MENU:
+                if (st.layout) drawTools(st,cursor,scroll); else drawStudio(st,cursor);
+                break;
+            case UiPanel::PLAYLIST_MENU:
+                drawList(st,cursor,scroll);
                 break;
             case UiPanel::ALIGN_MENU:
                 drawAlignMenu(st, cursor, alignActor, alignStep);
@@ -1027,9 +1178,24 @@ private:
     static constexpr float kAlignSclSteps[4] = {0.005f, 0.01f, 0.02f, 0.05f};
     // One row map for both input and rendering. A commissioned pair can swap
     // compatible roles but cannot open the actor editor or scan the world.
-    static int sceneActions(const UiViewState& st) { return st.scopedCatalog ? 10 : 11; }
+    static int sceneActions(const UiViewState& st) {
+        return st.choicePage ? 0 : (st.scopedCatalog ? 11 : 12)+int(bool(st.playlists))+int(st.studio.serial!=0);
+    }
     static int sceneAction(const UiViewState& st,int row) {
-        return st.scopedCatalog && row>=3 ? row+1 : row;
+        int action=st.scopedCatalog && row>=3 ? row+1 : row;
+        if (st.choices && action>=0 && action<10) {
+            // Speed, camera and auto mode first. Keep scope and the trailing
+            // studio, playlist, meter and exit actions exactly as before.
+            static constexpr int order[]={0,5,9,3,4,1,2,6,7,8};
+            return order[action];
+        }
+        if (st.studio.serial && action>=10) {
+            if (action==10) return 13;
+            --action;
+        }
+        // Keep all old shortcuts in place and End as the final item.
+        if (st.playlists && action>=10) return action==10 ? 12 : action==11 ? 11 : 10;
+        return action==10 ? 11 : action==11 ? 10 : action;
     }
     static int furnitureRows(const UiViewState& st) {
         return static_cast<int>(st.nearbyFurniture.size())+(st.scopedCatalog?1:2);
@@ -1454,6 +1620,16 @@ private:
     }
 
     void setPanelLocked(UiPanel p) {
+        if (panel_==UiPanel::SCENE_MENU && p!=UiPanel::SCENE_MENU) rememberSceneLocked();
+        if (p==UiPanel::NONE || panel_==UiPanel::NONE || panel_==UiPanel::HUD_ONLY ||
+            (p==UiPanel::SCENE_MENU && panel_==UiPanel::SCENE_MENU)) sceneFocus_.reset();
+        leftLayout_.reset();
+        interruptPadLocked();
+        cleanView_=false;
+        choiceStack_.clear();
+        if (view_.choicePage) { view_.choicePage=0; view_.layoutForPage(); }
+        view_.listDetail=-1;
+        view_.addingToList=false;
         leaveSearchPanelLocked();
         setRenamingSavedLocked(false);
         panel_ = p;
@@ -1467,6 +1643,7 @@ private:
         } else {
             cursor_ = 0;
             scroll_ = 0;
+            if (p==UiPanel::SCENE_MENU) restoreSceneLocked();
         }
         if (p == UiPanel::ALIGN_MENU) {
             if (alignActorIdx_ >= static_cast<int>(view_.alignSlots.size())) {
@@ -1563,22 +1740,158 @@ private:
         pushCommand(std::move(cmd));
     }
 
-    void handleSceneMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
-        const int navCount = static_cast<int>(view_.navItems.size());
-        const int total    = navCount + sceneActions(view_);
-        stepCursor(cursor_, scroll_, total, up, down);
+    static int sceneCapacity(const UiViewState& st) {
+        if (st.choicePage && st.choices &&
+            (st.choicePage==st.choices->favoritePage || st.choicePage==st.choices->managePage)) return 10;
+        if (st.choicePage && st.choices && st.choices->pages.at(st.choicePage).review) return 9;
+        if (st.choicePage || !st.choices || st.choices->actors.empty()) return kMaxVisibleRows;
+        const int band=st.pinned()?st.sceneRows()[st.pinned()-1].band:0;
+        return band>=3?6:band>=1?7:8;
+    }
+    void clampSceneLocked() {
+        if (view_.layout) { view_.layout->clamp(cursor_,scroll_); return; }
+        const int pins=view_.pinned(),capacity=sceneCapacity(view_);
+        const int total=int(view_.sceneRows().size())+sceneActions(view_);
+        cursor_=std::clamp(cursor_,0,std::max(0,total-1));
+        if (cursor_<pins) scroll_=0;
+        else scroll_=std::clamp(scroll_,cursor_-pins-capacity+1,cursor_-pins);
+        scroll_=std::clamp(scroll_,0,std::max(0,total-pins-capacity));
+    }
+    // Poses are a sparse grid. Never create a fake command for an empty cell.
+    void stepSceneLocked(bool up,bool down,bool left,bool right) {
+        const auto& rows=view_.sceneRows();
+        const int total=int(rows.size())+sceneActions(view_);
+        const int pins=view_.pinned();
+        if (total<=0) return;
+        clampSceneLocked();
+        if (cursor_<pins) {
+            const auto& row=rows[cursor_];
+            int other=-1;
+            for (int i=0;i<pins;++i) {
+                const auto& r=rows[i];
+                if (r.band==row.band && ((left && r.column<row.column) || (right && r.column>row.column))) {
+                    cursor_=i;
+                    return;
+                }
+                if ((up || down) && r.band==row.band+(up?-1:1)) {
+                    if (r.column==row.column) { cursor_=i; return; }
+                    other=i;
+                }
+            }
+            if (other>=0) { cursor_=other; return; }
+            if (up) cursor_=total-1;
+            if (down) cursor_=pins;
+        } else {
+            if (up) {
+                if (cursor_==pins && pins) {
+                    cursor_=pins-1;
+                    if (cursor_ && rows[cursor_-1].band==rows[cursor_].band) --cursor_;
+                } else cursor_=(cursor_-1+total)%total;
+            }
+            if (down) cursor_=(cursor_+1)%total;
+        }
+        clampSceneLocked();
+    }
+    void openChoiceLocked(size_t page,int selected=-1) {
+        if (!page || !view_.choices || page>=view_.choices->pages.size()) return;
+        rememberSceneLocked();
+        choiceStack_.push_back({view_.choicePage,cursor_,scroll_});
+        view_.choicePage=page;
+        view_.layoutForPage();
+        cursor_=scroll_=0;
+        if (selected>=0) {
+            const auto& rows=view_.sceneRows();
+            for (size_t i=0;i<rows.size();++i) if (rows[i].value==selected) cursor_=int(i);
+        }
+        clampSceneLocked();
+    }
+    bool backChoiceLocked() {
+        if (choiceStack_.empty()) return false;
+        const auto last=choiceStack_.back();
+        choiceStack_.pop_back();
+        view_.choicePage=last.page;
+        view_.layoutForPage();
+        cursor_=last.row;
+        scroll_=last.scroll;
+        restoreSceneLocked();
+        clampSceneLocked();
+        return true;
+    }
 
+    void handleSceneMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
+        const auto& rows=view_.sceneRows();
+        const int navCount = static_cast<int>(rows.size());
+        if (view_.layout) {
+            if (compactMoveLocked(up,down,left,right,select)) return;
+        } else {
+            if (left && view_.choicePage) { backChoiceLocked(); return; }
+            stepSceneLocked(up,down,left,right);
+        }
         if (cursor_ < navCount) {
-            if (select) {
+            if (select || (right && cursor_>=view_.pinned() && rows[cursor_].kind==NavItemView::Open)) {
+                const auto& choice=rows[static_cast<size_t>(cursor_)];
+                if (choice.kind==NavItemView::Unavailable) return;
+                if (choice.kind==NavItemView::Back) { backChoiceLocked(); return; }
+                if (choice.kind==NavItemView::Open) {
+                    openChoiceLocked(choice.page);
+                    return;
+                }
+                if (choice.kind==NavItemView::Previous || choice.kind==NavItemView::Next) {
+                    partCommandLocked(choice);
+                    return;
+                }
+                if (choice.kind==NavItemView::FavoriteToggle || choice.kind==NavItemView::FavoritePlay ||
+                    choice.kind==NavItemView::FavoriteRemove) {
+                    UiCommand cmd;
+                    if (choice.kind==NavItemView::FavoriteToggle) cmd.type=UiCommandType::FAVORITE_TOGGLE;
+                    else {
+                        cmd.type=choice.kind==NavItemView::FavoritePlay?UiCommandType::FAVORITE_PLAY:
+                                                                         UiCommandType::FAVORITE_REMOVE;
+                        cmd.intArg=choice.value;
+                    }
+                    cmd.fromChoices=view_.choices;
+                    pushCommand(std::move(cmd));
+                    return;
+                }
+                if (choice.kind==NavItemView::Speed || choice.kind==NavItemView::Camera) {
+                    const bool speed=choice.kind==NavItemView::Speed;
+                    UiCommand pick{speed?UiCommandType::SPEED_SELECT:UiCommandType::CAMERA_SELECT,choice.value};
+                    pick.fromChoices=view_.choices;
+                    pick.studioSerial=view_.studio.serial;
+                    pushCommand(std::move(pick));
+                    return;
+                }
                 UiCommand cmd;
-                cmd.type   = UiCommandType::NAVIGATE_SCENE;
-                cmd.strArg = view_.navItems[static_cast<size_t>(cursor_)].destinationId;
+                cmd.type=choice.kind==NavItemView::Direct ? UiCommandType::JUMP_TO_SCENE
+                                                        : UiCommandType::NAVIGATE_SCENE;
+                cmd.strArg=choice.destinationId;
+                cmd.fromChoices=view_.choices;
+                cmd.poseOnly=choice.kind==NavItemView::Direct && choice.section==NavItemView::Pose;
                 pushCommand(std::move(cmd));
+                if (view_.choicePage) backChoiceLocked();
             }
             return;
         }
 
-        const int actionIdx = sceneAction(view_,cursor_ - navCount);
+        const int actionIdx = view_.layout?view_.layout->action(cursor_):sceneAction(view_,cursor_ - navCount);
+        if (view_.layout && select && view_.studio.serial &&
+            (actionIdx==5 || actionIdx==1 || actionIdx==14 || actionIdx==15 || actionIdx==6)) {
+            openToolsLocked(actionIdx);
+            return;
+        }
+        if (!view_.layout && view_.choices && actionIdx==5 && view_.choices->cameraPage && (select || right)) {
+            openChoiceLocked(view_.choices->cameraPage,int(view_.studio.lens));
+            return;
+        }
+        if (view_.choices && actionIdx==0 && view_.choices->speedPage && select) {
+            openChoiceLocked(view_.choices->speedPage,view_.speedIndex);
+            return;
+        }
+        if (actionIdx==11) {
+            if (left || right || select)
+                pushCommand({UiCommandType::METER_ADJUST,left?-1:right?1:0});
+            return;
+        }
         if (actionIdx == 0) {  // Скорость +/-
             if (left)            pushCommand({UiCommandType::SPEED_DELTA, -1});
             else if (right || select) pushCommand({UiCommandType::SPEED_DELTA, +1});
@@ -1607,6 +1920,8 @@ private:
                 setPanelLocked(UiPanel::FURNITURE_MENU);
                 break;
             case 9: pushCommand({UiCommandType::TOGGLE_AUTOMODE}); break;
+            case 12: setPanelLocked(UiPanel::PLAYLIST_MENU); break;
+            case 13: setPanelLocked(UiPanel::STUDIO_MENU); break;
             case 10:
                 pushCommand({UiCommandType::END_SCENE});
                 panel_ = UiPanel::NONE;
@@ -1616,6 +1931,11 @@ private:
                 break;
         }
     }
+
+    #include "ae/game/list_panel.inl"
+    #include "ae/game/studio_panel.inl"
+    #include "ae/game/compact_input.inl"
+    #include "ae/game/tools_panel.inl"
 
     void handleAlignMenuInputLocked(bool up, bool down, bool left, bool right, bool select) {
         // Rows: 0=Actor, 1=Step, 2=X, 3=Y, 4=Z, 5=Rot, 6=Scale, 7=SoS Bend, 8=Reset, 9=Save
@@ -1792,6 +2112,11 @@ private:
         searchScroll_ = scroll_;
 
         if (select && cursor_ >= 0 && cursor_ < total) {
+            if (view_.addingToList) {
+                submitListLocked({ae::game::lists::Op::add},filtered[static_cast<size_t>(cursor_)]->sceneId);
+                backListLocked();
+                return;
+            }
             UiCommand cmd;
             cmd.type   = UiCommandType::JUMP_TO_SCENE;
             cmd.strArg = filtered[static_cast<size_t>(cursor_)]->sceneId;
@@ -2600,14 +2925,15 @@ private:
     }
 
     // Scrollbar Helper
-    static void drawScrollbar(float x, float y, float h, int scroll, int visible, int total) {
+    static void drawScrollbar(float x, float y, float h, int scroll, int visible, int total,
+                              uint32_t accent=col::kAccentPink) {
         if (total <= visible || total <= 0) return;
         constexpr float sw = 0.0035f;
         drawRect(x, y, sw, h, 0x1F293799u);
         const float thumbH = std::max(0.020f, h * (static_cast<float>(visible) / static_cast<float>(total)));
         const float maxScroll = static_cast<float>(std::max(1, total - visible));
         const float thumbY = y + (h - thumbH) * (static_cast<float>(scroll) / maxScroll);
-        drawRect(x, thumbY, sw, thumbH, col::kAccentPink);
+        drawRect(x, thumbY, sw, thumbH, accent);
     }
 
     // 2. START_MENU
@@ -2713,181 +3039,7 @@ private:
     }
 
     // 3. SCENE_MENU (Main OStim In-Scene Navigation Panel)
-    void drawSceneMenu(const UiViewState& st, int cursor, int scroll) {
-        constexpr float x = 0.022f;
-        constexpr float y = 0.045f;
-        constexpr float w = 0.295f;
-        constexpr float headerH = 0.072f;
-        constexpr float rowH    = 0.034f;
-        constexpr float footerH = 0.030f;
-
-        const int navCount = static_cast<int>(st.navItems.size());
-        const int total    = navCount + sceneActions(st);
-        const int visible  = std::min(total, kMaxVisibleRows);
-        const bool hasDivider = (navCount > 0 && scroll < navCount && (scroll + visible) > navCount);
-        constexpr float sepGap = 0.009f;
-        const float listH  = static_cast<float>(std::max(1, visible)) * rowH + (hasDivider ? sepGap : 0.0f) + 0.010f;
-        const float h      = headerH + listH + footerH;
-
-        drawFrameBox(x, y, w, h, col::kPanelBg, col::kBorder);
-
-        using i18n::Str;
-        using i18n::tr;
-        const std::string title = st.sceneTitle.empty() ? st.sceneId : st.sceneTitle;
-        char sub[160];
-        std::snprintf(sub, sizeof(sub), "%s  •  %s S%d/%d (%.2fx)",
-                      st.furnitureLabel.empty() ? tr(Str::OnGround) : st.furnitureLabel.c_str(),
-                      tr(Str::SceneSubSpeed), st.speedIndex + 1, std::max(1, st.speedCount), st.speedMultiplier);
-        drawPanelHeader(x, y, w, headerH, title.c_str(), sub);
-
-        // Speed segmented progress bar inside header
-        const int segs = std::clamp(st.speedCount, 1, 6);
-        const float barX = x + 0.012f;
-        const float barY = y + headerH - 0.014f;
-        const float barW = w - 0.024f;
-        const float gap  = 0.004f;
-        const float segW = (barW - gap * static_cast<float>(segs - 1)) / static_cast<float>(segs);
-        for (int s = 0; s < segs; ++s) {
-            const uint32_t sc = (s <= st.speedIndex) ? col::kAccentPink : col::kBarTrackBg;
-            drawRect(barX + static_cast<float>(s) * (segW + gap), barY, segW, 0.0055f, sc);
-        }
-
-        // Scrollable rows: Navigations + Quick Actions
-        const KeyHintLabels& k = st.keyHints;
-        char speedVal[48];
-        std::snprintf(speedVal, sizeof(speedVal), "◄ S%d/%d (%.2fx) ►",
-                      st.speedIndex + 1, std::max(1, st.speedCount), st.speedMultiplier);
-
-        const float listY = y + headerH + 0.005f;
-        for (int vi = 0; vi < visible; ++vi) {
-            const int idx = scroll + vi;
-            if (idx >= total) break;
-            const float sepOff = (hasDivider && idx >= navCount) ? sepGap : 0.0f;
-            const float ry = listY + static_cast<float>(vi) * rowH + sepOff;
-            const bool sel = (idx == cursor);
-
-            if (hasDivider && idx == navCount) {
-                drawRect(x + 0.010f, ry - sepGap * 0.5f - 0.0007f, w - 0.020f, 0.0014f, col::kSeparator);
-            }
-
-            if (sel) {
-                drawRect(x + 0.006f, ry + 0.0015f, w - 0.016f, rowH - 0.003f, col::kAccentPinkSoft);
-                drawRect(x + 0.006f, ry + 0.0015f, 0.0032f, rowH - 0.003f, col::kAccentPink);
-            }
-
-            if (idx < navCount) {
-                const NavItemView& nav = st.navItems[static_cast<size_t>(idx)];
-                const int tex = iconCache_.get(nav.iconPath);
-                float tx = x + 0.015f;
-                if (tex >= 0) {
-                    constexpr float iconH = 0.023f;
-                    const float iconW = iconWidthForHeight(iconH);
-                    drawImage(tex, x + 0.013f, ry + (rowH - iconH) * 0.5f, iconW, iconH, sel ? 1.0f : 0.85f);
-                    tx = x + 0.013f + iconW + 0.007f;
-                } else {
-                    drawRect(x + 0.014f, ry + 0.010f, 0.008f, 0.013f,
-                             nav.isTransition ? col::kAccentBlue : col::kAccentPink);
-                    tx = x + 0.028f;
-                }
-                const std::string& rawLbl = nav.label.empty() ? nav.destinationId : nav.label;
-                const char* dispLbl = i18n::translateNavLabel(rawLbl.c_str());
-                drawText(dispLbl, tx, ry + 0.008f, 0.0140f,
-                         sel ? col::kTextPrimary : col::kTextSecondary, 0);
-                drawText("▸", x + w - 0.016f, ry + 0.007f, 0.0150f,
-                         sel ? col::kAccentPink : col::kTextDim, 2);
-            } else {
-                const int act = sceneAction(st,idx - navCount);
-                const char* label = "";
-                std::string rightTxt;
-                uint32_t    rightCol = col::kTextSecondary;
-                uint32_t    labelCol = sel ? col::kTextPrimary : col::kTextSecondary;
-
-                switch (act) {
-                    case 0:
-                        label = tr(Str::SceneSpeedAdjust);
-                        rightTxt = speedVal;
-                        rightCol = col::kAccentPink;
-                        break;
-                    case 1:
-                        label = tr(Str::SceneUndressToggle);
-                        rightTxt = st.actorsUndressed ? tr(Str::StateUndressed) : tr(Str::StateDressed);
-                        rightCol = st.actorsUndressed ? col::kAccentPink : col::kTextDim;
-                        break;
-                    case 2:
-                        label = tr(Str::SceneAppearance);
-                        rightTxt = "▸";
-                        rightCol = col::kAccentPink;
-                        break;
-                    case 3: {
-                        label = tr(Str::SceneActors);
-                        char actBuf[32];
-                        std::snprintf(actBuf, sizeof(actBuf), "[%dP] ▸", std::max(1, st.actorCount));
-                        rightTxt = actBuf;
-                        rightCol = col::kAccentPink;
-                        break;
-                    }
-                    case 4:
-                        label = tr(Str::SceneSwapRoles);
-                        if (st.rolePermTotal > 1) {
-                            char permBuf[32];
-                            std::snprintf(permBuf, sizeof(permBuf), "◂ %d/%d ▸",
-                                          st.rolePermIndex + 1, st.rolePermTotal);
-                            rightTxt = permBuf;
-                        } else {
-                            rightTxt = "⇄";
-                        }
-                        rightCol = col::kAccentBlue;
-                        break;
-                    case 5:
-                        label = tr(Str::SceneFreeCam);
-                        rightTxt = st.freeCamActive ? (std::string(tr(Str::On)) + " (" + k.freeCam + ")") : ("(" + k.freeCam + ")");
-                        rightCol = st.freeCamActive ? col::kAccentGreen : col::kTextDim;
-                        break;
-                    case 6:
-                        label = tr(Str::SceneAlign);
-                        rightTxt = "(" + k.alignMenu + ") ▸";
-                        rightCol = col::kAccentBlue;
-                        break;
-                    case 7:
-                        label = tr(Str::SceneSearch);
-                        rightTxt = "(" + k.searchMenu + ") ▸";
-                        rightCol = col::kAccentPurple;
-                        break;
-                    case 8:
-                        label = tr(Str::SceneFurniture);
-                        rightTxt = "▸";
-                        rightCol = col::kAccentAmber;
-                        break;
-                    case 9:
-                        label = tr(Str::SceneAutoMode);
-                        rightTxt = st.autoModeActive
-                                       ? (std::string(tr(Str::On)) + " (" + k.autoMode + ")")
-                                       : (std::string(tr(Str::Off)) + " (" + k.autoMode + ")");
-                        rightCol = st.autoModeActive ? col::kAccentGreen : col::kTextDim;
-                        break;
-                    case 10:
-                        label = tr(Str::SceneEnd);
-                        rightTxt = "(" + k.endScene + ")";
-                        rightCol = col::kAccentRed;
-                        labelCol = sel ? col::kAccentRed : 0xFCA5A5FFu;
-                        break;
-                    default:
-                        break;
-                }
-                drawText(label, x + 0.016f, ry + 0.008f, 0.0138f, labelCol, 0);
-                drawText(rightTxt.c_str(), x + w - 0.016f, ry + 0.0085f, 0.0125f, rightCol, 2);
-            }
-        }
-
-        drawScrollbar(x + w - 0.007f, listY, listH - 0.010f, scroll, visible, total);
-
-        const float fy = y + h - footerH;
-        drawRect(x, fy, w, footerH, col::kFooterBg);
-        char foot[128];
-        std::snprintf(foot, sizeof(foot), tr(Str::SceneFooterFmt),
-                      cursor + 1, std::max(1, total));
-        drawText(foot, x + 0.010f, fy + 0.007f, 0.0115f, col::kTextDim, 0);
-    }
+    #include "ae/game/scene_panel.inl"
 
     // 4. ALIGN_MENU (6-DOF Real-Time Alignment Editor)
     void drawAlignMenu(const UiViewState& st, int cursor, int actorIdx, int stepIdx) {
@@ -3015,7 +3167,8 @@ private:
             std::snprintf(sub, sizeof(sub), tr(Str::SearchSubIdleFmt),
                           categoryLabel(cat), found);
         }
-        drawPanelHeader(x, y, w, headerH, tr(Str::SearchTitle), sub, col::kAccentPurple);
+        drawPanelHeader(x, y, w, headerH, st.addingToList
+            ? (listPt()?"Adicionar à lista":"Add to playlist") : tr(Str::SearchTitle), sub, col::kAccentPurple);
 
         // Text Search Bar right under Header
         const float sy = y + headerH + 0.004f;
@@ -4038,6 +4191,8 @@ private:
     // ---- Synchronized State ----
     mutable std::mutex    stateMtx_;
     UiViewState           view_;
+    struct ChoiceLevel { size_t page; int row,scroll; };
+    std::vector<ChoiceLevel> choiceStack_;
     UiPanel               panel_          = UiPanel::NONE;
     int                   cursor_         = 0;
     int                   scroll_         = 0;
@@ -4103,6 +4258,8 @@ private:
     HeadMarkerView        headMarker_{};
 
     std::mutex            cmdMtx_;
+    std::weak_ptr<const ae::game::SceneLayout> leftLayout_;
+    int leftCell_{};
     uint64_t              ownerTicket_{};
     std::deque<UiCommand> cmdQueue_;
 

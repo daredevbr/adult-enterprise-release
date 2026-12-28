@@ -1,44 +1,38 @@
-# Build 0.5.1 for LARP from source
+# Build Adult Enterprise 0.6.0 for Windows x64
 
-This is a build guide for developers. For a normal install, start with [the player guide](README.md). Building or testing here doesn't install anything and requires no game files, runner, animation library or Skyrim installation.
+[Player guide](README.md) · [Guia do jogador](LEIA-ME.md)
 
-## Toolchain
+The source archive builds the native module, manifest, standalone Animation Manager, Setup with the same converter embedded, manual ZIP, source ZIP and SHA-256 index. The combined manual archive also requires the separately distributed Work Issues package. No runner or game is required to compile. The builder does not download or convert animations.
 
-The Windows x64 release was built with the following tools.
+## Reference toolchain
 
-- Visual Studio 2022, Desktop development with C++, MSVC v143 (19.44.35228), Windows SDK 10.0.26100.0 and CMake 4.3.4.
-- .NET SDK 10.0.302 for Roslyn and the 64-bit .NET Framework 4.8 assemblies for the setup application.
-- CPython 3.14.6 x64 with Tk and the versions in `requirements-build.txt` for the archive builder, conversion tools and PyInstaller.
+- Visual Studio 2022, Desktop development with C++, MSVC v143 19.44.35228, Windows SDK 10.0.26100.0 and CMake 4.3.4.
+- .NET SDK 10.0.302 for Roslyn and the 64-bit .NET Framework 4.8 assemblies.
+- CPython 3.14.6 x64 with Tk on Windows and the exact packages in `requirements-build.txt`.
 
-Use a short empty working directory. Keep checkout bytes unchanged. The import library is generated locally from the included VISE interface files. Keep the license texts with the source.
+Extract into a short path. Keep file bytes and line endings intact. The CMake build creates its import library from the supplied interface definition. The VISE headers in `third_party/vise` are pinned to 1.1.0. Runtime DLLs are supplied separately with VISE.
 
-## Build and test
-
-Open PowerShell at the root of this source tree.
+## Build in PowerShell
 
 ```powershell
 py -3.14 -m venv .venv
-$python = '.\.venv\Scripts\python.exe'
-& $python -m pip install -r requirements-build.txt
-& $python -I -B -X utf8 tests/test_library.py
-& $python -I -B -X utf8 tests/test_distribution.py
-& $python -B -X utf8 build.py
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe -B -I build.py --work out\first
+.\.venv\Scripts\python.exe -B -I tests\test_distribution.py
+.\.venv\Scripts\python.exe -B -I tests\test_delivery.py out\first\release
 ```
 
-The tests use temporary fixtures, including interrupted library changes, invalid archives and modified files. The full build produces the native module, its manifest, the setup application, the standalone animation manager, a manual archive, a corresponding source archive and checksums. The player files are in `out/public/release`. Use a new work directory for another pass, for example `--work out/second`. The build refuses an existing work directory. `source-list.txt` is the complete list for this release.
+Use a fresh work directory each time. `build.py` validates the native module, descriptor and headers before packaging. To use an existing verified build, add `--binaries` followed by the directory containing the matching ASI and manifest. `--part animations` builds only the Animation Manager. `--part setup` creates both Windows tools. A full run also packages the two archives and generates `SHA256SUMS.txt`.
 
-Use `--part animations --work out/converter` to build just the animation manager. Use `--part setup --work out/installer` to build the native module and its installer. To build **only the native module**, use these commands.
+For a native build alone, run the following commands from the extracted source folder.
 
 ```powershell
-cmake -S . -B out/native -G "Visual Studio 17 2022" -A x64
-cmake --build out/native --config Release --parallel 3
-Get-FileHash out/native/Release/AdultEnterprise.asi -Algorithm SHA256
+cmake -S . -B out\native -G "Visual Studio 17 2022" -A x64
+cmake --build out\native --config Release --parallel 3
 ```
 
-Package **0.5.1** ships the original **0.5.0** native module and descriptor. Release numbering for the tools and the plugin is intentionally separate. This preserves the scene and phone APIs. The default manual ZIP places the module and descriptor under `plugins/`. You can also pass `--binaries <folder>` containing that exact pair to `build.py` to package it without recompiling. The official build expects `46342cd93b0c6ae5d5d566314e64c3bd2bb0ef30604589b5f894a647245b4017` for the module. Builds with another compiler or SDK may differ. `build.py` checks the exact release module, manifest and public headers before packaging. If the package step stops, compare the toolchain and the file hashes. The native build can still be inspected independently.
+Use `out\native\Release` for the resulting module and manifest. The packaged installer checks the exact release pair. Modified source, toolchains and build environments can produce different bytes. If developing a fork, coordinate a new identity with all clients and the converter before distributing. Do not pass a modified module off as the official pair.
 
-## Working on a fork
+`source-list.txt` is the explicit source archive inventory and includes itself. `tests/test_distribution.py` checks the archive layout and metadata in memory. `tests/test_delivery.py` compares the contents and hashes of a finished build without running the applications.
 
-Choose your own version and regenerate the metadata for your build. Include any new source files in `source-list.txt`. Update the checks in `build.py` and `tools/library/game.py` and review every consumer that checks the provider identity. A shared ABI number alone doesn't guarantee compatibility. Keep your own builds and libraries separate from an existing installation. Never ship the player's game data, converted assets or backups.
-
-The optional two-mod archive on the release page combines the two manual distributions. [Work Issues has its own source and build guide](https://github.com/daredevbr/work-issues-release/blob/v0.5.1/BUILD.md). The code licenses, credits and third-party notices are in [NOTICE.md](NOTICE.md) and the files it references.
+See [NOTICE.md](NOTICE.md), [LICENSE](LICENSE), [VISE](third_party/vise/LICENSE) and the converter credits in `THIRD_PARTY.txt`.

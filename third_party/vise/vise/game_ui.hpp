@@ -380,9 +380,12 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (VISE_CALL* group_close)(void* ctx, uint32_t id);
 
     /* An alert-based page: heading and body are literal UTF-8, buttons are
-     * 1..5 labels (A, B, X, Y, fifth). `priority` is 0..255 and `background`
-     * 0..6 (0 = no art). Returns the title's alert handle. page_poll() returns
-     * 1..5 for an A/B/X/Y/fifth press, or 0 when none. */
+     * 0..5 labels (A, B, X, Y, fifth; `buttons` may be NULL when
+     * `button_count == 0` for a buttonless status or backdrop alert).
+     * `priority` is 0..255 and `background` 0..6 (0 = no art). Returns the
+     * title's alert handle. page_poll() returns 1..5 for an A/B/X/Y/fifth
+     * press, or 0 when none, and is safe to call from any thread (including
+     * render/UI threads without title TLS). */
     vise_status_t (VISE_CALL* page_show)(
         void* ctx,
         const char* heading,
@@ -648,7 +651,8 @@ typedef struct vise_gameui_api_v1 {
      * script thread. on = 2: the first row only, the section's field reads 0
      * (its header hidden); a repeat request may switch between 1 and 2. */
     vise_status_t (VISE_CALL* phone_label_rows)(void* ctx, uint32_t hash, int32_t on);
-    /* Replace the buttons while retaining the caller's page handle. */
+    /* Replace the buttons (0..5; `buttons` may be NULL when `button_count == 0`
+     * to clear all buttons) while retaining the caller's page handle. */
     vise_status_t (VISE_CALL* page_update_buttons)(
         void* ctx, uint64_t handle, const char* heading, const char* body,
         const char* const* buttons, uint32_t button_count);
@@ -786,7 +790,7 @@ typedef struct vise_gameui_api_v1 {
      * words it serves. The first set of a hash claims a slot for the session
      * on the script thread (UNAVAILABLE elsewhere); later sets work on any
      * thread and keep the words before intact until the set after, for title
-     * threads still reading them. At most 512 hashes per session
+     * threads still reading them. At most 4096 hashes per session
      * (OUT_OF_MEMORY past that). INVALID_ARG: hash 0, a hash the title has a
      * text under, or one of VISE's own. text_clear() stops serving a hash;
      * a later text_set() serves it again in the same slot. */
@@ -890,6 +894,31 @@ typedef struct vise_gameui_api_v1 {
      * could not be wrapped. A pause-menu New Game does not read a save, so
      * nothing else clears that state. */
     vise_status_t (VISE_CALL* save_data_reset)(void* ctx, uint64_t* out_generation);
+
+    /* Check size before use. Set (1) or clear (0) the notification dot for
+     * a phone_app_add id. Visible tiles update immediately. Other tiles
+     * use the saved value on their next fill or page turn. */
+    vise_status_t (VISE_CALL* phone_app_dot)(void* ctx, uint32_t id, int32_t on);
+
+    /* Check size before use. Closes the native Pause Menu cleanly without
+     * synthesizing keyboard or gamepad input (thread-safe: enqueues the title's
+     * close-UI-apps command onto the UI thread). Safe to call from any thread
+     * while the Pause Menu is open. Returns VISE_OK when the close request was
+     * accepted, VISE_ERR_UNAVAILABLE when the Pause Menu is not open or the UI
+     * app manager is not active, or VISE_ERR_NOT_SUPPORTED when the close
+     * symbol could not be verified on this build. */
+    vise_status_t (VISE_CALL* pause_close)(void* ctx);
+
+    /* Check size before use. Supplemental Unicode/CJK glyph atlas for ui_kit
+     * (#439). need_text() collects non-Latin UTF-8 characters across scripts;
+     * glyph_atlas() builds and publishes them on demand into a 2048x<=1024
+     * picture (returning VISE_OK + *out_atlas NULL + reason "empty" when no
+     * extra characters were requested, or "building" while rasterizing). */
+    vise_status_t (VISE_CALL* need_text)(void* ctx, const char* utf8, size_t len);
+    vise_status_t (VISE_CALL* glyph_atlas)(
+        void* ctx,
+        const vise_gameui_atlas** out_atlas,
+        const char** out_reason);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

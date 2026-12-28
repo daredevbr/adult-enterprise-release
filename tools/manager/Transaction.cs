@@ -56,7 +56,7 @@ namespace AdultEnterprise.Setup
         }
     }
 
-    // LARP receipts bind the exact plugin directory and pre-install locations.
+    // Both player layouts use schema 2.
     internal sealed partial class Transaction
     {
         const string Original = Package.Former, Provider = Package.Provider, Manifest = Package.Manifest;
@@ -71,7 +71,11 @@ namespace AdultEnterprise.Setup
         Transaction(string path)
         {
             root = Root(path);
+
             plugins = Player.Plugins(root);
+
+
+
             history = Path.Combine(Extended(root), "AdultEnterprise.backup");
             journal = Path.Combine(history, "active.json");
             content = Path.Combine(plugins, Package.Library);
@@ -82,7 +86,11 @@ namespace AdultEnterprise.Setup
         internal static Map Run(Request request, Action<string> progress = null)
         {
             var tx = new Transaction(request.Root);
+
             request.CheckedRoot = Canonical(tx.plugins);
+
+
+
             string key = Hash(Utf8.GetBytes(tx.root.ToUpperInvariant()));
 
             string selected = Path.GetFullPath(request.Root).TrimEnd('\\');
@@ -99,6 +107,9 @@ namespace AdultEnterprise.Setup
                 switch (request.Operation)
                 {
                     case "inspect": return tx.Inspect();
+#if AE_BASE
+                    case "install": return tx.Install(request, progress);
+#endif
                     case "adopt": return tx.Adopt(request.Base, request.Copy, progress);
                     case "verify": return tx.Verify(request.Full, progress);
                     case "rollback": return tx.Rollback();
@@ -111,10 +122,38 @@ namespace AdultEnterprise.Setup
         string Archive(string name) { return Path.Combine(history, id, Archives[name]); }
         string Current(string name) { return Hash(Read(Target(name), owned: true)); }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
         void Exclusive()
         {
-            Require(Names.Equals(Root(root), root) && Names.Equals(Player.Plugins(root), plugins), "unsafe_directory");
+            Require(Names.Equals(Root(root), root), "unsafe_directory");
 
+            Require(Names.Equals(Player.Plugins(root), plugins), "unsafe_directory");
             Require(DirectoryKey() == directories, "confirmation_mismatch");
             if (host != null) Require(Player.Host(root) == host, "confirmation_mismatch");
 
@@ -125,9 +164,13 @@ namespace AdultEnterprise.Setup
 
         void Unique(long formerSize, long providerSize)
         {
+
             CheckAlternatives();
             foreach (string folder in LoadFolders())
             foreach (string path in Directory.EnumerateFileSystemEntries(folder))
+
+
+
             {
                 string name = Path.GetFileName(path);
                 if (!Names.Equals(Path.GetExtension(path), ".asi") ||
@@ -158,7 +201,11 @@ namespace AdultEnterprise.Setup
                 id = receipt.Get("id") as string;
                 phase = receipt.Get("phase") as string;
                 var entries = receipt.Get("sha256") as Map;
+
                 Require(Equals(receipt.Get("schema"), 2L) && receipt.Count == 8 &&
+
+
+
                         Regex.IsMatch(id ?? "", @"\A[0-9a-f]{32}\z") &&
                         (phase == "active" || phase == "staging" || phase == "restoring") &&
                         entries != null && entries.Count == Archives.Count, "invalid_transaction");
@@ -174,12 +221,14 @@ namespace AdultEnterprise.Setup
             }
             catch (Failure) { throw new Failure("invalid_transaction"); }
             Require(hashes[Provider] == Build.Module && hashes[Manifest] == Build.Manifest, "different_build");
+
             var layout = Json.Object(bytes);
             Require(Equals(layout.Get("version"), Build.Version), "different_build");
             Require(Equals(layout.Get("plugins"), Relative) && Equals(layout.Get("directories"), DirectoryKey()),
                     "confirmation_mismatch");
             prior = layout.Get("prior") as Map;
             CheckPrior(prior);
+
             DirectoryChain(Path.Combine(history, id));
             foreach (string name in Archives.Keys)
                 Require(Hash(Read(Archive(name), owned: true)) == hashes[name], "damaged_backup");
@@ -187,8 +236,12 @@ namespace AdultEnterprise.Setup
 
         byte[] Receipt(string label)
         {
+
             return Utf8.GetBytes(Json.Encode(new { schema = 2, id, phase = label, sha256 = hashes,
                 version = Build.Version, plugins = Relative, directories, prior }));
+
+
+
         }
 
         void Save(string label)
@@ -199,6 +252,7 @@ namespace AdultEnterprise.Setup
             previous = Hash(bytes);
         }
 
+
         bool HasCatalogFolders()
         {
             if (!Exists(content)) return false;
@@ -206,14 +260,22 @@ namespace AdultEnterprise.Setup
             return Exists(Path.Combine(content,"data")) || Exists(Path.Combine(content,"animations"));
         }
 
+
+
+
         Map Inspect()
         {
             if (Exists(journal)) Load();
             else phase = "ready";
             string blocked = Dependents();
+
+
+
+
             var info = new Map { {"phase", phase}, {"blocked", blocked},
                 {"originalSha256", phase == "ready" ? Current(Original) : hashes[Original]},
                 {"hasContent", HasCatalogFolders()}, {"canCopy", !Exists(content) && IsDirectory(source)} };
+
 
             info["plugins"] = Relative;
             InspectPlayer(info);
@@ -221,17 +283,24 @@ namespace AdultEnterprise.Setup
             info["manual"] = phase == "ready" && info["blocked"] == null && info["originalSha256"] == null &&
                 prior[Provider] != null && prior[Manifest] != null && !Moves(prior, Provider) &&
                 !Moves(prior, Manifest) && !Moves(prior, Preferences) && !Moves(prior, Package.Library);
+#if AE_BASE
+            OfferLibrary(info);
+#endif
+
 
             return info;
         }
 
         Map Adopt(string authorized, bool copyContent, Action<string> progress)
         {
-            installing = true;
             Exclusive();
             Require(!Exists(journal), "pending_transaction");
+
             Require(Json.Encode(Capture()) == Json.Encode(prior), "changed_during_scan");
             Require(!copyContent || !Moves(prior, Package.Library), "content_conflict");
+
+
+
             byte[] original = Read(Target(Original), owned: true);
             Require(Hash(original) == authorized, "base_mismatch");
             byte[] provider = Package.Extract(Provider, Build.Module);
@@ -244,18 +313,25 @@ namespace AdultEnterprise.Setup
             Action recheck = () =>
             {
                 Exclusive();
+
                 Require(!Exists(journal) && Current(Original) == authorized &&
                         Json.Encode(Capture()) == Json.Encode(prior), "changed_during_staging");
+
+
+
+
                 Unique(formerSize, provider.Length);
             };
             EnsureDirectory(history);
             if (copyContent)
             {
                 Library.Import(source, content, history, progress, recheck);
+
                 prior[Package.Library] = "p" + Identity(plugins) + Identity(content);
+
             }
             if (HasCatalogFolders()) Library.Assess(content, false, progress);
-            progress?.Invoke("Checking backups…");
+            progress?.Invoke("Conferindo as cópias de segurança…");
             id = Guid.NewGuid().ToString("N");
             EnsureDirectory(Path.Combine(history, id));
             if (original != null) Write(Archive(Original), original);
@@ -267,10 +343,15 @@ namespace AdultEnterprise.Setup
             try
             {
                 Write(Target(Original), null, authorized);
+
                 MovePrevious(Preferences, true);
                 MovePrevious(Package.Library, true);
                 InstallPart(Manifest, manifest);
                 InstallPart(Provider, provider);
+
+
+
+
                 Save("active");
                 return Verify(false, progress);
             }
@@ -284,6 +365,7 @@ namespace AdultEnterprise.Setup
 
         Map Verify(bool full, Action<string> progress)
         {
+
             bool manual = !Exists(journal);
             if (manual)
             {
@@ -297,6 +379,11 @@ namespace AdultEnterprise.Setup
             CheckPrevious(true);
 
             Require(manual || phase == "active", "recovery_required");
+
+
+
+
+
             Unique();
             Require(Current(Original) == null && Current(Provider) == hashes[Provider] &&
                     Current(Manifest) == hashes[Manifest], "unexpected_file");
@@ -314,7 +401,19 @@ namespace AdultEnterprise.Setup
 
         void CheckRestored(string path)
         {
+
             Require(Hash(Read(path, 65536, true)) == Hash(Receipt("restored")), "unexpected_file");
+
+
+
+
+
+
+
+
+
+
+
         }
 
         Map Rollback()
@@ -339,16 +438,27 @@ namespace AdultEnterprise.Setup
             byte[] marker = Receipt("restored");
             if (Exists(restored)) CheckRestored(restored);
             Exclusive();
+
             CheckPrevious(false);
+
             Save("restoring");
+
             RestorePart(Provider, current[Provider]);
             RestorePart(Manifest, current[Manifest]);
             MovePrevious(Package.Library, false);
             MovePrevious(Preferences, false);
+
+
+
+
             byte[] original = Read(Archive(Original), owned: true);
             Require(Hash(original) == hashes[Original], "damaged_backup");
             if (current[Original] == null && original != null) Write(Target(Original), original);
+
             Require(Restored(Provider) && Restored(Manifest) &&
+
+
+
                     Current(Original) == hashes[Original], "restore_failed");
             if (!Exists(restored)) Write(restored, marker);
             CheckRestored(restored);

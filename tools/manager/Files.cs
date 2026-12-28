@@ -37,6 +37,7 @@ namespace AdultEnterprise.Setup
         [StructLayout(LayoutKind.Sequential)]
         struct AttributeTag { internal uint Attributes, Tag; }
 
+
         [StructLayout(LayoutKind.Sequential)]
         struct FileInfoByHandle
         {
@@ -148,6 +149,24 @@ namespace AdultEnterprise.Setup
             }
         }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
         internal static string Root(string input)
         {
             Require(!String.IsNullOrWhiteSpace(input) && input.Length > 3 &&
@@ -156,13 +175,24 @@ namespace AdultEnterprise.Setup
             string root = Path.GetFullPath(input).TrimEnd('\\');
             Require(root.Length > 3, "unsafe_directory");
 
+
+
             DirectoryChain(Extended(root));
             root = Canonical(Extended(root)); // includes 8.3 aliases and substituted drives
+
+
 
             string folder = Extended(root);
             DirectoryChain(folder);
 
+
+
+
             return Player.Runtime(root);
+
+
+
+
         }
 
         internal static void Stopped(string root)
@@ -170,6 +200,23 @@ namespace AdultEnterprise.Setup
 
             Player.EnsureStopped(Process.GetProcessesByName);
             Player.CheckRunners();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
         }
 
@@ -206,6 +253,7 @@ namespace AdultEnterprise.Setup
             }
         }
 
+
         // Inspect only the PE header. Loading the image would run untrusted code.
         internal static void RequireX64(string path)
         {
@@ -224,6 +272,7 @@ namespace AdultEnterprise.Setup
                 Require(reader.ReadUInt32() == 0x4550 && reader.ReadUInt16() == 0x8664, "runner_required");
             }
         }
+
 
         internal static string Hash(byte[] bytes)
         {

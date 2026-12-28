@@ -11,17 +11,17 @@ import struct
 
 from packs import Problem, require, checked, regular, file_hash, loads, clean_name, folder_files
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 AE = {
-    "AdultEnterprise.asi": "46342cd93b0c6ae5d5d566314e64c3bd2bb0ef30604589b5f894a647245b4017",
-    "AdultEnterprise.manifest.json": "dceeae5ac37cba520e627a09b532dbc4df7f5abb53489ac6dfc875fe6816b4b3",
+    "AdultEnterprise.asi": "02400fb9c596b712243a7b41773ed4e223e91d2a24ed094dc18f2d5ee715be5d",
+    "AdultEnterprise.manifest.json": "4b4995732d04031a1be037d93533f4d8d5cd74cb482d6ec98e22c1a9db9fc92d",
 }
 HOST = {
-    "ViceHook.dll": "56adbc3049cd710e0d89271b681ff76ac324ab35db83f56a9ba964a218690f17",
-    "xinput1_4.dll": "3839e56216721ff74a2bb3bf916cc10f41640c7556aa20e382651d76c5fcfc0d",
-    "vise_core.dll": "1f0f980ab49d5ff4bcabae4640a5522fea93af3e78b51cf9c56e7c9fad50cbee",
-    "vise-bundle.json": "d102354842d1d2fe2fad90c002d84e1c9c5a41d40461d48d825fc6c80671a775",
-    "profiles/1.0.2.1.json": "4716aff968e8541f5920d983673c901961a6a1db96353110e928ff70d6bdfa22",
+    "ViceHook.dll": "20e3d4a7dec9e66d290cbb03af425465450254021fc3425b027c4b70fdf9aba2",
+    "xinput1_4.dll": "1468947b34a42fd3cc6faffa6bb70bbd2c3ade378710e23cc8c4cfed31864873",
+    "vise_core.dll": "f4a7cef12fe1a80e9cb891ea060601c2d2c4e4107c10557b3222b7dc42fcf3bc",
+    "vise-bundle.json": "84fef195e22129f23a283ad576c0342585b5bdc65ff6a463dcf5c668d058ae69",
+    "profiles/1.0.2.1.json": "4f13109f83f8010214a173d26952297ba84e72fde2ea01d2e1ecb859873f2be4",
 }
 RUNNER = re.compile(r"(?:cnf-)?larp[a-z0-9_.-]*\.exe", re.I | re.ASCII)
 HELPER = re.compile("setup|launcher|install|crash|updat|helper|gpufixer", re.I)
@@ -46,7 +46,7 @@ class Process(ct.Structure):
                 ("name", wt.WCHAR * 260)]
 
 
-def stopped():
+def stopped(*, extra=()):
     snapshot = win("CreateToolhelp32Snapshot", wt.HANDLE, wt.DWORD, wt.DWORD)(2, 0)
     require(snapshot and snapshot != wt.HANDLE(-1).value, "Can't check running apps.")
     try:
@@ -56,7 +56,7 @@ def stopped():
         require(ok, "Could not check if the game is closed.")
         advance = win("Process32NextW", wt.BOOL, wt.HANDLE, ct.POINTER(Process))
         while ok:
-            require(not RUNNER.fullmatch(info.name) and
+            require(info.name.casefold() not in extra and not RUNNER.fullmatch(info.name) and
                     info.name.casefold() not in {"vodka.exe", "game_scarlett_master.exe"},
                     "Close the game and launcher before changing the animation library.")
             ok = advance(snapshot, ct.byref(info))
@@ -164,6 +164,49 @@ def config_text(path, limit):
     return text
 
 
+def check_packages(root, scripts, *, exists, checked, config_text, loads, require):
+    """VISE 1.1.0 resolves packages beside scripts_dir. Keep interrupted recovery reachable."""
+    import re
+    home = root / "AdultEnterprise.Library"
+    if exists(home):
+        checked(home)
+        if exists(home / "pending.json"):
+            checked(home / "pending.json", False)
+            return
+    parts = scripts.replace("\\", "/").rstrip("/").split("/")
+    for part in parts:
+        require(re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_. -]*", part)
+                and not part.endswith((" ", "."))
+                and not re.fullmatch(r"(?:con|nul|prn|aux|(?:com|lpt)[0-9])(?:\..*)?", part, re.I),
+                "Set scripts_dir to a safe relative folder in vise.ini.")
+    folder = root
+    for part in (*parts[:-1], "packages"):
+        folder /= part
+        if not exists(folder):
+            return
+        checked(folder)
+    message = "Check the plugins list in the VISE package manifest."
+    for child in folder.iterdir():
+        if child.name == ".disabled" or child.is_file():
+            continue
+        checked(child)
+        manifest = child / "vise.mod.json"
+        if not exists(manifest):
+            continue
+        text = config_text(manifest, 64 << 10)
+        try:
+            config = loads(text, True)
+        except (ValueError, RecursionError):
+            require(False, message)
+            return
+        require(isinstance(config, dict) and isinstance(config.get("plugins", []), list), message)
+        for plugin in config.get("plugins", []):
+            require(isinstance(plugin, str) and plugin.strip(), message)
+            name = plugin.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            require(name not in ("adultenterprise.asi", "workissues.asi"),
+                    "A VISE package also declares Adult Enterprise or Work Issues. Resolve the conflict first.")
+
+
 def plugin_folder(root):
     settings = {}
     section = None
@@ -188,6 +231,8 @@ def plugin_folder(root):
         else:
             require(section is not None, message)
     require(seen, message)
+    check_packages(root, settings.get("scripts_dir", "scripts"), exists=exists,
+                   checked=checked, config_text=config_text, loads=loads, require=require)
     for name in ("enable_save_blob", "game_ui_phone", "game_ui_text"):
         require(settings.get(name, "true").lower() in ("1", "true"), "Enable " + name + " in vise.ini.")
     require(settings.get("game_tick", "frame").lower() == "frame", "Set game_tick to frame in vise.ini.")
@@ -202,23 +247,25 @@ def plugin_folder(root):
     plugins = root.joinpath(*parts)
     require(len(str(plugins)) < 150 and str(plugins).encode("mbcs").decode("mbcs") == str(plugins),
             "Use a shorter LARP path supported by the Windows system code page.")
-    require(exists(plugins), "Install Adult Enterprise 0.5.1 into the VISE plugins folder first.")
+    require(exists(plugins), "Install Adult Enterprise 0.6.0 into the VISE plugins folder first.")
     checked(plugins)
     require(plugins.resolve(strict=True) == plugins, "Use the full VISE plugins folder name.")
     return plugins
 
 
-def check_locations(root, plugins):
+def check_locations(root, plugins, *, separate_vodka=False, vodka=False):
     outer = installation(root)
     if exists(outer / "lmb.toml"):
         text = config_text(outer / "lmb.toml", 256 << 10)
         require(not re.search(r"^\s*clean_launch\s*=\s*true\b", text, re.I | re.M),
                 "Turn off clean launch to enable mods.")
     require(not exists(root / "xinput1_4_orig.dll"), "Review the extra XInput proxy before continuing.")
+    if separate_vodka:
+        outer = root
     locations = {root, plugins, root / "compat", root / "plugins", outer / "mods", root / "mods"}
-    if os.environ.get("LOCALAPPDATA"):
+    if not vodka and plugins != root / "mods" and os.environ.get("LOCALAPPDATA"):
         locations.add(Path(os.environ["LOCALAPPDATA"]) / "larp/mods")
-    if os.environ.get("LARP_MODS_DIR"):
+    if not vodka and plugins != root / "mods" and os.environ.get("LARP_MODS_DIR"):
         locations.add(Path(os.environ["LARP_MODS_DIR"]))
     for directory in locations:
         require(directory.is_absolute() and len(directory.parts) > 1
@@ -291,21 +338,20 @@ def check_pair(root, plugins):
         require(checked(path, False).st_size > 0, message)
 
 
-def check_setup(root, plugins):
+def check_setup(root, plugins, *, version=VERSION, modules=AE, separate=False):
     outer = installation(root)
     for place in {root, outer}:
         for name in ("WorkIssues.backup", "TMHT.backup"):
             if exists(place / name):
                 regular(place / name, True)
                 require(not exists(place / name / "pending.json"), "Finish the pending mod update first.")
-    if outer != root:
+    if outer != root and not separate:
         for name, marker in (("AdultEnterprise.backup", "active.json"), ("AdultEnterprise.Library", "pending.json")):
             if exists(outer / name):
                 regular(outer / name, True)
                 require(not exists(outer / name / marker), "Resolve the other installation in the LARP folder.")
     preview = paired(root)
-    if preview:
-        check_pair(root, plugins)
+    require(not preview, "Restore the 0.5.0 pair with its own manager before using AE 0.6.0.")
     history = root / "AdultEnterprise.backup"
     if exists(history):
         regular(history, True)
@@ -315,11 +361,11 @@ def check_setup(root, plugins):
             message = "Finish or restore the AE setup before changing the library."
             require(not preview and isinstance(state, dict) and len(state) == 8 and state.get("schema") == 2
                     and isinstance(state.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", state["id"])
-                    and state.get("version") == VERSION and state.get("directories") == directory_key(root, plugins)
+                    and state.get("version") == version and state.get("directories") == directory_key(root, plugins)
                     and state.get("phase") == "active" and isinstance(state.get("plugins"), str)
                     and state["plugins"].casefold() == str(plugins.relative_to(root)).casefold()
                     and isinstance(state.get("sha256"), dict)
-                    and all(state["sha256"].get(name) == digest for name, digest in AE.items()), message)
+                    and all(state["sha256"].get(name) == digest for name, digest in modules.items()), message)
             prior = state.get("prior")
             require(isinstance(prior, dict) and set(prior) == {*AE, "AdultEnterprise", "AdultEnterprise.ini"}
                     and all(v is None or isinstance(v, str) and re.fullmatch(r"[pmo][0-9a-f]{48}", v)
@@ -331,8 +377,8 @@ def check_game(root):
     plugins = plugin_folder(root)
     check_setup(root, plugins)
     for folder, hashes, message in (
-        (root, HOST, "Install the official VISE 0.9.10 Runner Bundle with its included ViceHook."),
-        (plugins, AE, "Install the matching Adult Enterprise 0.5.1 release first.")):
+        (root, HOST, "Install the official VISE 1.1.0 Runner Bundle with its included ViceHook."),
+        (plugins, AE, "Install the matching Adult Enterprise 0.6.0 module and manifest first.")):
         for name, value in hashes.items():
             file = folder / name
             require(exists(file) and checked(file, False).st_size <= 16 << 20 and file_hash(file) == value, message)

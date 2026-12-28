@@ -9,7 +9,8 @@ import re
 import shutil
 import uuid
 
-from game import check_game, exists, paired, stopped
+from game import exists, paired
+from tools.ae_addons.controller import binding, check_game, check_history, stopped
 from packs import HEX, clean_name, folder_files, regular, require, file_hash, tree_hash, loads
 
 FOLDERS = ("animations", "data", "icons", "sounds", "translations", "pack-credits")
@@ -136,7 +137,7 @@ class Store:
 
     def writable(self):
         require(not self.read_only and not paired(self.root),
-                "This pair is read-only. Restore it with its own manager before switching to AE 0.5.1.")
+                "This pair is read-only. Restore it with its own manager before switching to AE 0.6.0.")
 
     def begin(self, replace=False):
         self.writable()
@@ -181,7 +182,7 @@ class Store:
         save_json(stage / RECEIPT, dict(schema=1, id=tx.name, packs=packs,
                   created=datetime.now(timezone.utc).isoformat(), summary=summary, digests=staged))
         new = {**staged, RECEIPT: stamp(stage / RECEIPT)}
-        data = dict(schema=1, id=tx.name, old=old, new=new, location=self.location)
+        data = dict(schema=1, id=tx.name, old=old, new=new, location=self.location, binding=binding())
         save_json(tx / "operation.json", data)
         require(stamps(self.base) == old, "The library changed during conversion. Nothing was replaced.")
         self.check_before_move(tx)
@@ -223,6 +224,7 @@ class Store:
             regular(p, True)
         data = read_json(tx / "operation.json")
         require(data["id"] == tx_id and not exists(tx / "restored.json"), "Incorrect backup identity.")
+        check_history(data, self.location)
         require(data.get("location", self.location) == self.location,
                 "The VISE plugins folder changed. Restore the original plugins_dir before recovery.")
         if recovery:

@@ -39,13 +39,14 @@ struct OnlygramPhone {
         return wi && !GetProcAddress(wi,"WorkIssuesOnlygramV1");
     }
     static bool compatible(const UI& ui) {
-        return ui.available && ui.ctx && ui.version==VISE_GAMEUI_API_VERSION &&
-            ui.size>=offsetof(UI,phone_overlay_set)+sizeof(ui.phone_overlay_set) &&
+        return ui.size>=offsetof(UI,phone_overlay_set)+sizeof(ui.phone_overlay_set) &&
+            ui.available && ui.ctx && ui.version==VISE_GAMEUI_API_VERSION &&
             ui.picture_rgba && ui.picture_release && ui.phone_app_add &&
             ui.phone_app_remove && ui.phone_app_poll && ui.phone_is_open &&
             ui.phone_screen_state && ui.phone_overlay_set;
     }
     static bool query(UI& ui) {
+        ui={};
         auto get=ae::game::Generation::resolve();
         return get && get(&ui,sizeof(ui)) && compatible(ui);
     }
@@ -132,7 +133,7 @@ struct OnlygramPhone {
         *this={};
     }
     void sync(UI& ui,const ae::og::Router& r,bool open,Id now) {
-        const bool any=std::any_of(r.slots.begin(),r.slots.end(),[](const auto& s){return s.visible();});
+        const bool any=std::any_of(r.slots.begin(),r.slots.end(),[](const auto& s){return s.inInbox();});
         for (U32 i=0;i<tiles.size();++i) {
             const auto* e=i?&r.slots[i-1]:nullptr;
             const bool wanted=e?e->enabled():any;

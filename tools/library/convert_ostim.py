@@ -1,17 +1,32 @@
-# SPDX-License-Identifier: GPL-3.0-only
-# Adapted for Adult Enterprise on 2026-12-23 from OStimGTA. See NOTICE.md.
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# OStimGTA, charleskleinman/OStimGTA, tools/convert_ostim.py @ baf15f5ff29e.
+# Adult Enterprise, 2026-12-27. Adaptação da amostragem intercalada, FK e
+# descoberta de clipes. Validação da base e montagem offline indivisível no AE.
+# Proteções de nomes, caminhos e ícones adaptadas de daredevbr/adult-enterprise-release
+# @ 8041cfa, tools/library/{packs,convert_ostim}.py (GPL-3.0-only).
 """
-Local OStim Standalone conversion for AE Animation Manager.
+OStimNG + Universal Add-On -> OStimGTA Asset Conversion Pipeline.
 
-The library manager selects a base and optional packs, checks the inputs and
-allocates an empty staging directory. This module builds OANM motion clips,
-scene definitions, support data and the clip manifest there. Only the manager
-can activate the result after checking the catalog and baking contact tracks.
+Converts base OStimNG plus any user-imported OStim Standalone add-on packs into OStimGTA format:
+  1. Havok .hkx animations -> binary .oanim v2 clips + manifest.json
+     + verified canonical Skyrim bind pose diagnostic report.
+     Supports all observed Skyrim/XPMSSE track layouts (97, 99, 108, 109, 115, 120, 126, 156, 242)
+     via dynamic bone-name FK resolution.
+  2. Generic pack layout auto-detection: discovers meshes/, SKSE/Plugins/OStim scenes,
+     timed annotations, icons (choosing a single theme when multiple FOMOD icon themes exist),
+     sounds, and translations, while automatically deduplicating spawned-furniture FOMOD variants.
+  3. Scene JSON normalization: merges shared manualHubs/tt_*.json navigation hubs across packs,
+     materializes reverse "origin" navigation edges so C++ GraphTable connects all packs,
+     and filters out unplayable scenes / missing speed clips cleanly.
+  4. Merges all supporting OStim JSONs (actions, action tags, facial expressions,
+     furniture types, sequences, voice sets, options, actor properties, equip objects,
+     events), UTF-8 translations, WAV sounds, and RGBA PNG icons (<=128x128).
 """
 
 from __future__ import annotations
 
+import argparse
 import glob
 import hashlib
 import json
@@ -20,20 +35,26 @@ import multiprocessing
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from PIL import Image
 
-import inspect_hkx as ih
-from packs import clean_name, parts
+# A montagem privada pode ter também o leitor de outra edição em sys.path.
+if __package__:
+    from . import inspect_hkx as ih
+else:
+    import inspect_hkx as ih
 
 
 class ConversionCancelled(Exception):
@@ -51,6 +72,11 @@ OANIM_FLAG_HAS_ROOT_POS = 1 << 0
 OANIM_FLAG_LOOPING = 1 << 1
 OANIM_TARGET_FPS = 30.0
 SKYRIM_TO_METERS = 1.0 / 70.0  # 1 Skyrim unit = 1/70 m (~1.42857 cm)
+
+
+INTERLEAVED = "hkaInterleavedUncompressedAnimation"
+SPLINE = "hkaSplineCompressedAnimation"
+POSITIONAL_LAYOUTS = frozenset((97, 99, 108, 109, 115, 120, 126, 156, 242))
 
 # Canonical 56-slot humanoid enum:
 # (slot_id, canonical_slot_name, default_skyrim_track_index, accepted_skyrim_bone_names)
@@ -213,6 +239,15 @@ GENERIC_PACKS: List[Tuple[str, str]] = []
 _GENERIC_SKIP_DIRS = {"behaviors", "nemesis_engine", "anim-objects", "_zips", ".git", ".github", "source", "sources"}
 
 
+def _non_animation(filename: str) -> bool:
+    name = filename.lower()
+    return name.endswith(".hkx") and (
+        name in ("defaultfemale.hkx", "defaultmale.hkx")
+        or name.startswith(("skeleton", "ragdoll"))
+        or "behavior" in name
+    )
+
+
 def register_generic_pack(label: str, folder: str) -> None:
     """Register a user-added OStim Standalone add-on whose layout is auto-detected."""
     if label not in PACK_ORDER:
@@ -271,8 +306,12 @@ def make_generic_excluder(root: str) -> Callable[[str], bool]:
     def excl(path: str) -> bool:
         rel = os.path.relpath(os.path.abspath(path), root_abs)
         parts = [p for p in re.split(r"[\\/]+", rel) if p and p != "."]
-        for i, part in enumerate(parts):
-            low = part.lower()
+        if parts and _non_animation(parts[-1]):
+            return True
+        lower = [part.lower() for part in parts]
+        for i, low in enumerate(lower):
+            if i >= 2 and lower[i-2:i] == ["meshes", "actors"] and low != "character":
+                return True
             if low in _GENERIC_SKIP_DIRS:
                 return True
             if "spawn" in low and _is_spawn_variant(root_abs, parts, i):
@@ -324,7 +363,7 @@ def count_generic_pack(root: str) -> Tuple[int, int]:
     for md in layout["meshes"]:
         for dp, dn, fn in os.walk(md):
             dn[:] = [d for d in dn if not excl(os.path.join(dp, d))]
-            hkx += sum(1 for f in fn if f.lower().endswith(".hkx"))
+            hkx += sum(1 for f in fn if f.lower().endswith(".hkx") and not excl(os.path.join(dp, f)))
     for od in layout["ostim"]:
         for dp, dn, fn in os.walk(od):
             dn[:] = [d for d in dn if not excl(os.path.join(dp, d))]
@@ -402,6 +441,15 @@ def qrot_batch(q: np.ndarray, v: np.ndarray) -> np.ndarray:
     return v + qw * t + np.cross(qxyz, t)
 
 
+def qslerp_batch(q0: np.ndarray, q1: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """Arco curto em xyzw. sinc evita a divisão por zero nas rotações iguais."""
+    dot = np.sum(q0 * q1, axis=1, keepdims=True)
+    q1 = np.where(dot < 0, -q1, q1)
+    angle = np.arccos(np.minimum(np.abs(dot), 1.0)) / np.pi
+    # O fator comum 1/sinc(angle) se cancela na normalização final.
+    return qnorm_batch((1 - t) * np.sinc((1 - t) * angle) * q0 + t * np.sinc(t * angle) * q1)
+
+
 def enforce_hemisphere_continuity(quats: np.ndarray) -> np.ndarray:
     """Ensure w >= 0 on frame 0 and dot(q[f], q[f-1]) >= 0 for all f >= 1."""
     out = quats.copy()
@@ -474,6 +522,28 @@ def sample_tracks_batch(
 ) -> Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray]]:
     """Sample local positions & rotations for required tracks at all sample_times."""
     num_frames = sample_times.shape[0]
+    if info.num_frames <= 0 or any(t < 0 or t >= info.num_transform_tracks for t in track_ids):
+        raise ValueError("Trilhas ou quadros HKX ausentes.")
+    if info.anim_class == INTERLEAVED:
+        # O leitor já verificou escala unitária, finitude e norma das rotações.
+        n, tracks = info.num_frames, info.num_transform_tracks
+        if (info.anim_type != 1 or len(info.interleaved_transforms) != n * tracks * 48
+                or not math.isfinite(info.duration) or (n > 1 and info.duration <= 0)):
+            raise ValueError("Transformações intercaladas inválidas.")
+        values = np.frombuffer(info.interleaved_transforms, "<f4").reshape(n, tracks, 12)
+        frames = np.zeros(num_frames) if n == 1 else np.clip(sample_times / info.duration, 0, 1) * (n - 1)
+        first = frames.astype(np.intp)
+        last = np.minimum(first + 1, n - 1)
+        alpha = (frames - first)[:, None]
+        positions, rotations = {}, {}
+        for track in track_ids:
+            a = values[first, track, :8].astype(np.float64)
+            b = values[last, track, :8].astype(np.float64)
+            positions[track] = (1.0 - alpha) * a[:, :3] + alpha * b[:, :3]
+            rotations[track] = qslerp_batch(qnorm_batch(a[:, 4:]), qnorm_batch(b[:, 4:]), alpha)
+        return positions, rotations
+    if info.anim_class != SPLINE or not 0 < info.num_blocks <= info.num_frames:
+        raise ValueError(f"Classe HKX sem animação suportada: {info.anim_class!r}")
     frames_per_block = max(1, info.max_frames_per_block - 1)
     if info.frame_duration > 0.0:
         global_frames = np.clip(
@@ -555,29 +625,41 @@ class CanonicalBindPose:
     source_242_file: str
 
 
+def _base_hkx(anim_root: str, name: str, *, extended: bool = False) -> ih.HKXAnimationInfo:
+    """A pose de referência usa índices fixos e não aceita remapeamento implícito."""
+    matches = glob.glob(os.path.join(glob.escape(anim_root), "**", name), recursive=True)
+    if not matches:
+        raise FileNotFoundError(f"Referência ausente na base OStim: {name}")
+    if len(matches) != 1:
+        raise ValueError(f"Referência ambígua na base OStim: {name}")
+    try:
+        info = ih.parse_hkx(matches[0])
+        slots, parents, _, _ = resolve_fk_and_slots(info)
+    except ValueError as exc:
+        # O nome de referência vem da lista fixa. O diagnóstico da interface
+        # não deve exibir a pasta particular do jogador ou da transação.
+        exc.ostim_reference = name
+        raise
+    expected = FK_TOPO_ORDER_ALL if extended else FK_TOPO_ORDER_BASE
+    count = 56 if extended else 52
+    if (extended and info.num_transform_tracks != 242
+            or slots[:count] != [(s, SLOT_DEFAULT_TRACK[s]) for s in range(count)]
+            or any(t not in parents or parents[t] != SKYRIM_PARENTS[t] for t in expected)):
+        raise ValueError(f"Esqueleto de referência incompatível com a base OStim: {name}")
+    return info
+
+
 def build_canonical_bind_pose(anim_root: str) -> CanonicalBindPose:
     """
     Build the exact left-right symmetric canonical Skyrim neutral standing bind pose
     in canonical character basis (Right = +X, Forward = +Y, Up = +Z, ground Z = 0).
     """
-    stand_m_matches = glob.glob(os.path.join(anim_root, "**", "OStim1PStandingM_0.hkx"), recursive=True)
-    stand_242_matches = glob.glob(
-        os.path.join(anim_root, "**", "OStim2PStandingApartToSittingMF_0.hkx"), recursive=True
-    )
-    if not stand_m_matches:
-        raise FileNotFoundError("Could not find OStim1PStandingM_0.hkx for canonical bind pose")
-    if not stand_242_matches:
-        raise FileNotFoundError("Could not find OStim2PStandingApartToSittingMF_0.hkx for 242-track bind pose")
-
-    stand_m_path = stand_m_matches[0]
-    stand_242_path = stand_242_matches[0]
-
-    info_m = ih.parse_hkx(stand_m_path)
+    info_m = _base_hkx(anim_root, "OStim1PStandingM_0.hkx")
     t0 = np.array([0.0], dtype=np.float64)
     lpos_m, lrot_m = sample_tracks_batch(info_m, t0, FK_TOPO_ORDER_BASE)
     wpos_m, wrot_m = run_fk_batch(lpos_m, lrot_m, FK_TOPO_ORDER_BASE)
 
-    info_242 = ih.parse_hkx(stand_242_path)
+    info_242 = _base_hkx(anim_root, "OStim2PStandingApartToSittingMF_0.hkx", extended=True)
     lpos_242, lrot_242 = sample_tracks_batch(info_242, t0, FK_TOPO_ORDER_ALL)
 
     sky_pelvis_height_m = float(wpos_m[5][0, 2] * SKYRIM_TO_METERS)
@@ -623,15 +705,18 @@ def build_canonical_bind_pose(anim_root: str) -> CanonicalBindPose:
         sky_pelvis_height_m=sky_pelvis_height_m,
         bind_quat_by_slot=bind_quat_np,
         bind_inv_quat_by_slot=bind_inv_np,
-        source_standing_file=stand_m_path,
-        source_242_file=stand_242_path,
+        source_standing_file=info_m.path,
+        source_242_file=info_242.path,
     )
 
 
-def verify_vectorized_bspline(anim_root: str) -> None:
+def verify_vectorized_bspline(anim_root: str) -> bool:
     """Assert vectorized B-spline evaluation matches scalar inspect_hkx to < 1e-11."""
-    test_path = glob.glob(os.path.join(anim_root, "**", "OStim1PStandingF_0.hkx"), recursive=True)[0]
-    info = ih.parse_hkx(test_path)
+    info = _base_hkx(anim_root, "OStim1PStandingF_0.hkx")
+    if info.anim_class == INTERLEAVED:
+        return False  # O diagnóstico geométrico continua obrigatório.
+    if info.anim_class != SPLINE:
+        raise ValueError("Animação de referência sem formato suportado.")
     tracks, _, _ = ih.decode_spline_block(info, 0)
     u_test = np.linspace(0.0, float(info.max_frames_per_block - 1), 37, dtype=np.float64)
     max_err_p = 0.0
@@ -652,6 +737,7 @@ def verify_vectorized_bspline(anim_root: str) -> None:
                 max_err_r = max(max_err_r, float(np.max(np.abs(vr[i] - np.asarray(sr)))))
     if max_err_p > 1e-11 or max_err_r > 1e-11:
         raise AssertionError(f"Vectorized B-spline mismatch! pos_err={max_err_p}, rot_err={max_err_r}")
+    return True
 
 
 def run_bind_pose_diagnostics(anim_root: str, bind: CanonicalBindPose, report_path: str) -> str:
@@ -679,9 +765,8 @@ def run_bind_pose_diagnostics(anim_root: str, bind: CanonicalBindPose, report_pa
     ]
 
     for fname, mode in check_clips:
-        p = glob.glob(os.path.join(anim_root, "**", fname), recursive=True)[0]
-        info = ih.parse_hkx(p)
-        topo = FK_TOPO_ORDER_ALL if info.num_transform_tracks >= 242 else FK_TOPO_ORDER_BASE
+        info = _base_hkx(anim_root, fname)
+        topo = FK_TOPO_ORDER_BASE
         t0 = np.array([0.0], dtype=np.float64)
         lpos, lrot = sample_tracks_batch(info, t0, topo)
         wpos, wrot = run_fk_batch(lpos, lrot, topo)
@@ -709,22 +794,25 @@ def run_bind_pose_diagnostics(anim_root: str, bind: CanonicalBindPose, report_pa
         pelv_head = pos_m["Head"] - pos_m["Pelvis"]
         lines.append("")
 
+        valid = True
         if mode == "standing":
-            assert 0.0 <= pos_m["L_Foot"][2] <= 0.14
-            assert 0.0 <= pos_m["R_Foot"][2] <= 0.14
-            assert -0.02 <= pos_m["L_Toe0"][2] <= 0.05
-            assert 0.85 <= pos_m["Pelvis"][2] <= 1.05
-            assert 1.50 <= pos_m["Head"][2] <= 1.75
-            assert pos_m["L_Thigh"][0] < 0.0 and pos_m["R_Thigh"][0] > 0.0
-            assert pos_m["L_Toe0"][1] > pos_m["L_Foot"][1]
-            assert pos_m["R_Toe0"][1] > pos_m["R_Foot"][1]
-            assert qangle_deg(delta_q["Pelvis"]) < 15.0
-            assert qangle_deg(delta_q["Head"]) < 15.0
+            valid = (0.0 <= pos_m["L_Foot"][2] <= 0.14
+                     and 0.0 <= pos_m["R_Foot"][2] <= 0.14
+                     and -0.02 <= pos_m["L_Toe0"][2] <= 0.05
+                     and 0.85 <= pos_m["Pelvis"][2] <= 1.05
+                     and 1.50 <= pos_m["Head"][2] <= 1.75
+                     and pos_m["L_Thigh"][0] < 0.0 < pos_m["R_Thigh"][0]
+                     and pos_m["L_Toe0"][1] > pos_m["L_Foot"][1]
+                     and pos_m["R_Toe0"][1] > pos_m["R_Foot"][1]
+                     and qangle_deg(delta_q["Pelvis"]) < 15.0
+                     and qangle_deg(delta_q["Head"]) < 15.0)
         elif mode == "lying_female":
-            assert 0.08 <= pos_m["Pelvis"][2] <= 0.30
-            assert pelv_head[1] > 0.55 and abs(pelv_head[2]) < 0.15
             pelv_fwd = qrot_batch(wrot[5], np.array([[0.0, 1.0, 0.0]]))[0]
-            assert pelv_fwd[2] > 0.70
+            valid = (0.08 <= pos_m["Pelvis"][2] <= 0.30
+                     and pelv_head[1] > 0.55 and abs(pelv_head[2]) < 0.15
+                     and pelv_fwd[2] > 0.70)
+        if not valid:
+            raise ValueError(f"Pose incompatível na base OStim: {fname}")
 
     report_text = "\n".join(lines)
     os.makedirs(os.path.dirname(report_path), exist_ok=True)
@@ -753,80 +841,51 @@ def resolve_fk_and_slots(
         num_transform_tracks == 242 (verified canonical XPMSSE layout).
     """
     n_tracks = info.num_transform_tracks
-    name_to_idx: Dict[str, int] = {}
-    if len(info.annotation_track_names) == n_tracks:
-        for idx, nm in enumerate(info.annotation_track_names):
-            if nm and nm not in name_to_idx:
-                name_to_idx[nm] = idx
-    has_names = bool(name_to_idx)
+    if not 0 < n_tracks <= 4096:
+        raise ValueError("Quantidade de trilhas HKX inválida.")
+    names = info.annotation_track_names
+    binding = info.track_to_bone_indices
+    if binding and (len(binding) != n_tracks or min(binding) < 0 or len(set(binding)) != n_tracks):
+        raise ValueError("Vínculo HKX incompleto ou ambíguo.")
+    named = any(names)
+    if named and len(names) != n_tracks:
+        raise ValueError("Nomes de ossos não correspondem às trilhas HKX.")
 
+    # Os nomes distinguem a ordem própria de cada rig. Um nome ausente
+    # jamais pode tomar emprestada a trilha já atribuída a outro osso.
+    definitions = dict(FK_STRUCTURAL_BONES)
+    definitions.update({key: (idx, aliases) for _, key, idx, aliases in CANONICAL_SLOTS})
+    by_name = {name: key for key, (_, aliases) in definitions.items() for name in aliases}
     key_to_track: Dict[str, int] = {}
+    for track, name in enumerate(names):
+        key = by_name.get(name)
+        if key:
+            if key in key_to_track:
+                raise ValueError(f"Osso HKX duplicado: {key}")
+            key_to_track[key] = track
 
-    # 1. Resolve structural root/COM
-    for key in ("ROOT", "COM"):
-        def_idx, cands = FK_STRUCTURAL_BONES[key]
-        tidx: Optional[int] = None
-        if has_names:
-            for c in cands:
-                if c in name_to_idx:
-                    tidx = name_to_idx[c]
-                    break
-        if tidx is None and def_idx < n_tracks:
-            tidx = def_idx
-        if tidx is not None:
-            key_to_track[key] = tidx
+    # Sem nomes, usar o vínculo explícito ou o esquema Skyrim já suportado.
+    # Em splines antigos com nomes esparsos, completar só posições vazias.
+    if not named or (info.anim_class == SPLINE and "" in names):
+        if binding:
+            by_bone = {bone: track for track, bone in enumerate(binding)}
+        elif n_tracks in POSITIONAL_LAYOUTS:
+            by_bone = {track: track for track in range(n_tracks)}
+        else:
+            by_bone = {}
+        for key, (idx, _) in definitions.items():
+            if idx >= 97 and (named or n_tracks != 242):
+                continue
+            track = by_bone.get(idx)
+            if track is not None and (not named or not names[track]):
+                key_to_track.setdefault(key, track)
 
-    # 2. Resolve base 52 canonical slots (0..51)
-    slot_tracks: List[Tuple[int, int]] = []
-    for sid, sname, def_idx, cands in CANONICAL_SLOTS:
-        if sid >= 52:
-            continue
-        tidx = None
-        if has_names:
-            for c in cands:
-                if c in name_to_idx:
-                    tidx = name_to_idx[c]
-                    break
-        if tidx is None and def_idx < n_tracks:
-            tidx = def_idx
-        if tidx is not None:
-            key_to_track[sname] = tidx
-            slot_tracks.append((sid, tidx))
+    missing = [SLOT_NAMES[s] for s in range(22) if SLOT_NAMES[s] not in key_to_track]
+    if missing:
+        raise ValueError("Ossos essenciais ausentes: " + ", ".join(missing))
+    slot_tracks = [(sid, key_to_track[key]) for sid, key in SLOT_NAMES.items() if key in key_to_track]
 
-    # 3. Resolve XPMSSE extra anatomy (slots 52..55 + PreBreast/PreButt helpers)
-    xpmsse_pairs = [
-        (52, "L_BREAST", "L_PREBREAST"),
-        (53, "R_BREAST", "R_PREBREAST"),
-        (54, "L_BUTT", "L_PREBUTT"),
-        (55, "R_BUTT", "R_PREBUTT"),
-    ]
-    slot_meta_by_id = {sid: (sname, def_idx, cands) for sid, sname, def_idx, cands in CANONICAL_SLOTS}
-    for sid, sname, pre_key in xpmsse_pairs:
-        _, def_idx, cands = slot_meta_by_id[sid]
-        pre_def, pre_cands = FK_STRUCTURAL_BONES[pre_key]
-
-        t_bone: Optional[int] = None
-        t_pre: Optional[int] = None
-        if has_names:
-            for c in cands:
-                if c in name_to_idx:
-                    t_bone = name_to_idx[c]
-                    break
-            for c in pre_cands:
-                if c in name_to_idx:
-                    t_pre = name_to_idx[c]
-                    break
-        elif n_tracks == 242:
-            t_bone = def_idx
-            t_pre = pre_def
-
-        if t_bone is not None:
-            if t_pre is not None:
-                key_to_track[pre_key] = t_pre
-            key_to_track[sname] = t_bone
-            slot_tracks.append((sid, t_bone))
-
-    # 4. Build per-clip parent map by resolved track index
+    # Build per-clip parent map by resolved track index
     parents_by_track: Dict[int, Optional[int]] = {}
     for key, tidx in key_to_track.items():
         par_key = LOGICAL_PARENTS.get(key)
@@ -854,20 +913,35 @@ def convert_single_hkx(
 ) -> Dict:
     """Convert one .hkx file to .oanim v2 binary format and return manifest metadata."""
     info = ih.parse_hkx(hkx_path)
+    if info.anim_class not in (SPLINE, INTERLEAVED):
+        raise ValueError(f"Classe HKX sem animação suportada: {info.anim_class!r}")
     slot_tracks, parents_by_track, topo_order, pelvis_track = resolve_fk_and_slots(info)
-    num_bones = len(slot_tracks)
+    resolved = dict(slot_tracks)
+    num_bones = 56 if all(s in resolved for s in range(52, 56)) else 52
+    if not 0.2 < sky_pelvis_height_m < 2.5:
+        raise ValueError("Altura da pelve inválida na pose de referência.")
+    for sid in resolved:
+        if sid < num_bones:
+            q = bind_inv_by_slot.get(sid)
+            if q is None or np.shape(q) != (4,) or not math.isclose(float(np.dot(q, q)), 1., abs_tol=1e-5):
+                raise ValueError(f"Pose de referência inválida para {SLOT_NAMES[sid]}.")
 
     # Uniform target bake timestamps at 30 FPS preserving exact last frame at duration
     duration = float(info.duration)
-    if duration <= 0.0 or info.num_frames <= 1:
+    if (not math.isfinite(duration) or duration < 0 or info.num_frames <= 0
+            or (duration == 0 and info.anim_class != SPLINE)):
+        raise ValueError("Duração ou quantidade de quadros inválida.")
+    if duration == 0 or info.num_frames == 1:
         num_frames = 1
         sample_times = np.array([0.0], dtype=np.float64)
     else:
         num_intervals = max(1, int(round(duration * OANIM_TARGET_FPS)))
         num_frames = num_intervals + 1
+        if num_frames > 36000:  # src/oanim.h
+            raise ValueError("Quantidade de quadros acima do limite OANM.")
         sample_times = np.linspace(0.0, duration, num_frames, dtype=np.float64)
 
-    # Vectorized spline sampling + dynamic FK
+    # Vectorized spline/interleaved sampling + dynamic FK
     local_pos, local_rot = sample_tracks_batch(info, sample_times, topo_order)
     world_pos, world_rot = run_fk_batch(local_pos, local_rot, topo_order, parents_by_track)
 
@@ -880,15 +954,21 @@ def convert_single_hkx(
     root_rot_delta = pelvis_delta.astype(np.float32)
 
     # Spine0 relative to pelvis (meters, character space): both are children of COM and slide against each other
-    spine0_track = dict(slot_tracks)[1]
+    spine0_track = resolved[1]
     spine0_off = ((world_pos[spine0_track] - world_pos[pelvis_track]) * SKYRIM_TO_METERS).astype(np.float32)
 
     # Quantized int16 bone deltas (F, num_bones, 4)
     q_deltas_i16 = np.empty((num_frames, num_bones, 4), dtype=np.int16)
-    for bi, (sid, tid) in enumerate(slot_tracks):
+    for sid in range(num_bones):
+        tid = resolved.get(sid)
+        if tid is None:  # Apenas dedos ausentes (22..51), delta neutro.
+            q_deltas_i16[:, sid, :] = (0, 0, 0, 32767)
+            continue
         qd = qnorm_batch(qmul_batch(world_rot[tid], bind_inv_by_slot[sid][None, :]))
+        if not np.isfinite(qd).all():
+            raise ValueError(f"Rotação inválida para {SLOT_NAMES[sid]}.")
         qd = enforce_hemisphere_continuity(qd)
-        q_deltas_i16[:, bi, :] = np.clip(np.rint(qd * 32767.0), -32767, 32767).astype(np.int16)
+        q_deltas_i16[:, sid, :] = np.clip(np.rint(qd * 32767.0), -32767, 32767).astype(np.int16)
 
     if not (np.all(np.isfinite(root_pos)) and np.all(np.isfinite(root_rot_delta))
             and np.all(np.isfinite(spine0_off))):
@@ -907,8 +987,10 @@ def convert_single_hkx(
             return
         seen_anns.add(dedup_key)
         txt_bytes = atext.encode("utf-8")
-        if len(txt_bytes) > 65535:
-            txt_bytes = txt_bytes[:65535]
+        # Um tempo decimal de JSON pode diferir do mesmo instante em float32 no HKX.
+        if (not 0 <= atime <= np.finfo(np.float32).max
+                or np.float32(atime) > np.float32(duration) or len(txt_bytes) > 1024):
+            raise ValueError("Anotação fora dos limites OANM.")
         anns.append((float(atime), txt_bytes))
 
     for _, _, atime, atext in info.annotations:
@@ -919,8 +1001,8 @@ def convert_single_hkx(
             add_ann(float(atime), atext)
 
     anns.sort(key=lambda x: x[0])
-    if len(anns) > 65535:
-        anns = anns[:65535]
+    if len(anns) > 8192:
+        raise ValueError("Quantidade de anotações acima do limite OANM.")
     num_annotations = len(anns)
 
     flags = OANIM_FLAG_HAS_ROOT_POS | (OANIM_FLAG_LOOPING if is_looping else 0)
@@ -942,7 +1024,7 @@ def convert_single_hkx(
     assert len(header) == 48
 
     # 2. Bone Slot Table
-    slot_table = struct.pack(f"<{num_bones}I", *(sid for sid, _ in slot_tracks))
+    slot_table = struct.pack(f"<{num_bones}I", *range(num_bones))
 
     # 3. Tightly packed frame data
     frame_dtype = np.dtype(
@@ -1016,37 +1098,33 @@ def verify_oanim_file(path: str) -> Tuple[int, int, int, float]:
     magic, ver, flags, dur, fps, nframes, nbones, nann, pelv_h, r0, r1, r2, r3 = struct.unpack_from(
         "<4sIIffIHHf4I", data, 0
     )
-    if not math.isfinite(dur) or not math.isfinite(fps) or not math.isfinite(pelv_h) or dur < 0 or fps <= 0:
-        raise ValueError("Invalid clip timing")
-    if not (magic == OANIM_MAGIC):
-        raise ValueError(f"Bad magic {magic!r}")
-    if not (ver == OANIM_VERSION):
-        raise ValueError(f"Bad version {ver}")
-    if not (nframes >= 1):
-        raise ValueError(f"Bad numFrames {nframes}")
-    if not (nbones in (52, 56)):
-        raise ValueError(f"Unexpected numBones {nbones}")
-    if not ((r0, r1, r2, r3) == (0, 0, 0, 0)):
-        raise ValueError("Non-zero reserved fields")
+    # game.check_clip também verifica bibliotecas anteriores. Respeitar o
+    # formato de leitura, sem impor os padrões de escrita do conversor atual.
+    if (magic != OANIM_MAGIC or ver != OANIM_VERSION or not 1 <= nframes <= 36000
+            or nbones not in (52, 56) or nann > 8192 or any((r0, r1, r2, r3))
+            or not all(map(math.isfinite, (dur, fps, pelv_h))) or dur < 0 or fps <= 0):
+        raise ValueError(f"{path}: cabeçalho OANM inválido")
 
     off = 48
     slots = struct.unpack_from(f"<{nbones}I", data, off)
     off += nbones * 4
-    if not (slots[0] == 0):
-        raise ValueError("Slot 0 must be PELVIS")
+    if slots[0] != 0 or len(set(slots)) != nbones or max(slots) >= 56:
+        raise ValueError(f"{path}: tabela de ossos inválida")
 
     frame_stride = 12 + 16 + 12 + nbones * 8
     off += nframes * frame_stride
-    if not (off <= len(data)):
+    if off > len(data):
         raise ValueError(f"{path}: truncated frame data")
 
     for _ in range(nann):
-        _, tlen = struct.unpack_from("<fH", data, off)
+        atime, tlen = struct.unpack_from("<fH", data, off)
+        if not 0 <= atime <= dur or tlen > 1024:
+            raise ValueError(f"{path}: anotação inválida")
         off += 6
         _ = data[off:off + tlen].decode("utf-8")
         off += tlen
-    if not (off == len(data)):
-        raise ValueError(f"{path}: trailing bytes ({len(data) - off})")
+    if off != len(data):
+        raise ValueError(f"{path}: invalid length ({len(data) - off})")
     return nframes, nbones, nann, dur
 
 
@@ -1270,7 +1348,7 @@ def discover_all_pack_sources(
         for dirpath, dirnames, filenames in os.walk(hkx_root):
             dirnames[:] = [d for d in sorted(dirnames) if not excl(os.path.join(dirpath, d))]
             for fn in sorted(filenames):
-                if fn.lower().endswith(".hkx"):
+                if fn.lower().endswith(".hkx") and not _non_animation(fn):
                     fp = os.path.join(dirpath, fn)
                     if not excl(fp):
                         hkx_files.append(fp)
@@ -1528,6 +1606,7 @@ def process_and_write_scenes(
     hub_src_packs: Dict[str, Set[str]] = {}   # tt_ hub id -> packs that ship a copy of it
 
     for ss in scene_sources:
+        _scene_parts(ss)
         sid = ss.scene_id
         if sid.startswith("tt_"):
             hub_src_packs.setdefault(sid, set()).add(ss.pack)
@@ -1685,12 +1764,27 @@ def process_and_write_scenes(
                 clean_navs.append(nv)
             d["navigations"] = clean_navs
 
-    # This directory belongs to a new build.
+    # O agrupamento de hubs pode trocar tanto a pasta quanto o caminho relativo.
+    # Conferir o resultado completo antes de substituir qualquer árvore de cenas.
+    destinations = {}
+    used_out_paths: Set[str] = set()
+    for sid, ss in sorted(playable.items()):
+        destination = os.path.join(*_scene_parts(ss))
+        if destination.casefold() in used_out_paths:
+            stem, ext = os.path.splitext(ss.rel_subpath)
+            destination = os.path.join(_component(ss.pack), *_parts(f"{stem}_{sid}{ext}"))
+        if destination.casefold() in used_out_paths:
+            raise ValueError("Colisão de caminhos de cenas.")
+        used_out_paths.add(destination.casefold())
+        destinations[sid] = destination
+
+    # Step E: Clear dist/OStimGTA/data/scenes and write normalized scenes under <PackName>/...
     scenes_out_root = os.path.join(out_dir, "data", "scenes")
+    if os.path.isdir(scenes_out_root):
+        shutil.rmtree(scenes_out_root)
     os.makedirs(scenes_out_root, exist_ok=True)
 
     pack_stats: Dict[str, Dict] = {}
-    used_out_paths: Set[str] = set()
 
     for sid, ss in sorted(playable.items()):
         d = ss.data
@@ -1720,14 +1814,7 @@ def process_and_write_scenes(
         if sid.startswith("tt_") or d.get("noRandomSelection"):
             st["hubs"] += 1
 
-        out_path = os.path.join(scenes_out_root, clean_name(pack), *parts(ss.rel_subpath))
-        out_low = out_path.lower()
-        if out_low in used_out_paths:
-            base_noext, ext = os.path.splitext(out_path)
-            out_path = f"{base_noext}_{sid}{ext}"
-            out_low = out_path.lower()
-        used_out_paths.add(out_low)
-
+        out_path = os.path.join(scenes_out_root, destinations[sid])
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         payload = json.dumps(d, ensure_ascii=False, indent=2)
         with open(out_path, "w", encoding="utf-8", newline="\n") as f:
@@ -1761,8 +1848,8 @@ def convert_dds_icons_multi(
         if not os.path.isdir(src_root):
             continue
         files = sorted(
-            glob.glob(os.path.join(src_root, "**", "*.dds"), recursive=True)
-            + glob.glob(os.path.join(src_root, "**", "*.png"), recursive=True)
+            glob.glob(os.path.join(glob.escape(src_root), "**", "*.dds"), recursive=True)
+            + glob.glob(os.path.join(glob.escape(src_root), "**", "*.png"), recursive=True)
         )
         for src_path in files:
             rel = os.path.relpath(src_path, src_root)
@@ -1777,7 +1864,7 @@ def convert_dds_icons_multi(
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
             with Image.open(src_path, formats=("DDS", "PNG")) as im:
                 if max(im.size) > 4096:
-                    raise ValueError("Icon exceeds the supported dimensions.")
+                    raise ValueError("Dimensões do ícone superiores a 4096 pixels.")
                 rgba = im.convert("RGBA")
                 w, h = rgba.size
                 if w > max_size or h > max_size:
@@ -1799,7 +1886,7 @@ def copy_sounds_multi(sound_roots: List[Tuple[str, str]], out_dir: str) -> Tuple
     for _, src_root in sound_roots:
         if not os.path.isdir(src_root):
             continue
-        for src_path in sorted(glob.glob(os.path.join(src_root, "**", "*.wav"), recursive=True)):
+        for src_path in sorted(glob.glob(os.path.join(glob.escape(src_root), "**", "*.wav"), recursive=True)):
             rel = os.path.relpath(src_path, src_root)
             k = rel.replace("\\", "/").lower()
             if k in seen:
@@ -1840,7 +1927,7 @@ def copy_ostim_nonscene_json_multi(
             src_sub = os.path.join(src_root, sub)
             if not os.path.isdir(src_sub):
                 continue
-            for src_path in sorted(glob.glob(os.path.join(src_sub, "**", "*.json"), recursive=True)):
+            for src_path in sorted(glob.glob(os.path.join(glob.escape(src_sub), "**", "*.json"), recursive=True)):
                 rel = os.path.relpath(src_path, src_root)
                 k = rel.replace("\\", "/").lower()
                 if k in seen_rel:
@@ -1866,7 +1953,7 @@ def copy_translations_multi(tr_roots: List[Tuple[str, str]], out_dir: str) -> Tu
     for _, src_root in tr_roots:
         if not os.path.isdir(src_root):
             continue
-        for src_path in sorted(glob.glob(os.path.join(src_root, "*.txt"))):
+        for src_path in sorted(glob.glob(os.path.join(glob.escape(src_root), "*.txt"))):
             bn = os.path.basename(src_path)
             if bn.lower() in seen:
                 continue
@@ -1891,7 +1978,7 @@ def copy_translations_multi(tr_roots: List[Tuple[str, str]], out_dir: str) -> Tu
 def verify_scene_animation_coverage(data_dir: str, manifest_anims: Dict[str, Dict]) -> Tuple[int, List[str]]:
     """Verify EVERY speed & actor animation referenced in emitted scene JSONs exists in manifest."""
     scenes_dir = os.path.join(data_dir, "scenes")
-    scene_files = sorted(glob.glob(os.path.join(scenes_dir, "**", "*.json"), recursive=True))
+    scene_files = sorted(glob.glob(os.path.join(glob.escape(scenes_dir), "**", "*.json"), recursive=True))
     available = set(manifest_anims.keys())
     checked_refs = 0
     missing: List[str] = []
@@ -1928,6 +2015,180 @@ def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
         raise ConversionCancelled("Conversion cancelled by user")
 
 
+_UNSAFE_NAME = re.compile(r'[\x00-\x1f<>:"|?*\\/]|[\u202a-\u202e\u2066-\u2069]')
+_DEVICE = re.compile(r"(?i)(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])")
+
+
+def _component(name: str) -> str:
+    """Nomes vindos de listas de eventos e cenas nunca são caminhos."""
+    if (not isinstance(name, str) or not 0 < len(name) <= 235 or name.endswith((".", " "))
+            or _UNSAFE_NAME.search(name) or _DEVICE.fullmatch(name.partition(".")[0].rstrip(" "))
+            or (hasattr(os.path, "isreserved") and os.path.isreserved(name))):
+        raise ValueError("Identificador de arquivo ou pacote inválido.")
+    return name
+
+
+def _parts(name: str) -> Tuple[str, ...]:
+    if not isinstance(name, str) or not 0 < len(name) < 1000:
+        raise ValueError("Tamanho de caminho inválido.")
+    name = name.replace("\\", "/")
+    if PureWindowsPath(name).anchor or name.count("/") >= 32:
+        raise ValueError("Caminho de pacote absoluto ou profundo demais.")
+    return tuple(_component(part) for part in name.split("/"))
+
+
+def _scene_parts(scene: SceneSource) -> Tuple[str, ...]:
+    _component(scene.scene_id)
+    return (_component(scene.pack), *_parts(scene.rel_subpath))
+
+
+def _local_path(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or PureWindowsPath(value).drive.startswith("\\\\"):
+        raise ValueError("Escolha um caminho absoluto em disco local.")
+    return path
+
+
+def _plain(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Caminho com redirecionamento.")
+    return info
+
+
+def _directory(path: Path) -> os.stat_result:
+    for parent in reversed(path.parents):
+        _plain(parent)
+    info = _plain(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Esperada uma pasta local.")
+    return info
+
+
+def _check_source(root: Path, cancel_event: Optional[threading.Event]) -> None:
+    """Examinar somente a base ou o pacote selecionado antes dos glob recursivos."""
+    _directory(root)
+    pending = [(root, 0)]
+    count = 0
+    while pending:
+        _check_cancel(cancel_event)
+        directory, depth = pending.pop()
+        for child in directory.iterdir():
+            count += 1
+            if count > 70_000 or depth >= 32:
+                raise ValueError("Quantidade de arquivos ou níveis de pasta acima do limite.")
+            _component(child.name)
+            info = _plain(child)
+            if stat.S_ISDIR(info.st_mode):
+                pending.append((child, depth + 1))
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Entrada de pacote não regular ou com vínculo físico.")
+
+
+def _publish_catalog(stage: Path, output: Path, parent: os.stat_result,
+                     cancel_event: Optional[threading.Event]) -> None:
+    """Mover apenas o catálogo de trabalho. Um leitor breve pode prender a pasta no Windows."""
+    original = _directory(stage)
+    # O limite inclui todas as tentativas. Não repetir a conversão, a gravação
+    # de recibos ou a troca da biblioteca ativa por causa de um arquivo aberto.
+    waits = iter((.05, .10, .20, .30, .40, .50))
+    while True:
+        _check_cancel(cancel_event)
+        if (not os.path.samestat(parent, _directory(output.parent))
+                or not os.path.samestat(original, _directory(stage))
+                or os.path.lexists(output)):
+            raise ValueError("O destino mudou durante a conversão.")
+        try:
+            stage.rename(output)
+            return
+        except PermissionError as error:
+            delay = next(waits, None)
+            if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
+def run_conversion_offline(
+    ref_data: str,
+    packs_dir: Optional[str],
+    out_dir: str,
+    enabled_packs: Optional[Iterable[str]] = None,
+    progress_cb: Optional[Callable[[str, int, int, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    workers: Optional[int] = None,
+    force: bool = False,
+    skip_anims: bool = False,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict:
+    """Montagem privada em destino novo ou vazio, sem ler nem trocar uma biblioteca ativa."""
+    if not ref_data or not out_dir or skip_anims:
+        raise ValueError("Informe base e destino explícitos e converta o lote completo.")
+    _check_cancel(cancel_event)
+    base = _local_path(ref_data)
+    packs = _local_path(packs_dir) if packs_dir else None
+    output = _local_path(out_dir)
+    parent = _directory(output.parent)
+    current = _directory(output) if os.path.lexists(output) else None
+    if current and any(output.iterdir()):
+        raise ValueError("Escolha um destino novo ou vazio.")
+
+    selected = {p.strip().lower() for p in enabled_packs} if enabled_packs is not None else None
+    included = {"ostim"}
+    sources = []
+    if packs:
+        _directory(packs)
+        for label, folder in GENERIC_PACKS:
+            key = label.lower()
+            if selected is not None and key not in selected:
+                continue
+            _component(label)
+            if key in included:
+                raise ValueError("Pacote ambíguo.")
+            included.add(key)
+            sources.append(packs / _component(folder))
+    if selected is not None and selected != included:
+        raise ValueError("Seleção sem a base OStim ou com pacote não registrado.")
+    for root in (base, packs):
+        if root and (root == output or root in output.parents or output in root.parents):
+            raise ValueError("Mantenha as fontes separadas do destino.")
+    # Não varrer toda a pasta indicada por engano como base. Só as cinco
+    # raízes efetivamente usadas pelo conversor podem contribuir com dados.
+    _check_source(base / "meshes/actors/character/animations/OStim", cancel_event)
+    for relative in ("SKSE/Plugins/OStim", "Interface/OStim", "Sound/fx/OStim", "Interface/translations"):
+        folder = base / relative
+        try:
+            _directory(folder)
+        except FileNotFoundError:
+            continue
+        sources.append(folder)
+    for root in sources:
+        _check_source(root, cancel_event)
+
+    # O caminho de trabalho fica no mesmo volume. Uma falha de leitura,
+    # conversão, conferência ou cancelamento descarta apenas esta montagem.
+    with tempfile.TemporaryDirectory(prefix=".ae-hkx-", dir=output.parent) as work:
+        stage = Path(work) / "catalog"
+        result = run_conversion(str(base), str(packs) if packs else None, str(stage),
+                                enabled_packs=included, progress_cb=progress_cb, log_cb=log_cb,
+                                workers=workers, force=force, cancel_event=cancel_event)
+        _check_cancel(cancel_event)
+        if not os.path.samestat(parent, _directory(output.parent)):
+            raise ValueError("O destino mudou durante a conversão.")
+        if current:
+            if not os.path.samestat(current, _directory(output)):
+                raise ValueError("O destino mudou durante a conversão.")
+            output.rmdir()  # Somente se ainda estiver vazio.
+        elif os.path.lexists(output):
+            raise ValueError("O destino surgiu durante a conversão.")
+        try:
+            _publish_catalog(stage, output, parent, cancel_event)
+        except BaseException:
+            if current and os.path.samestat(parent, _directory(output.parent)) and not os.path.lexists(output):
+                output.mkdir()
+            raise
+    return result
+
+
 def run_conversion(
     ref_data: str,
     packs_dir: Optional[str],
@@ -1941,19 +2202,19 @@ def run_conversion(
     cancel_event: Optional[threading.Event] = None,
 ) -> Dict:
     """
-    Convert the supplied inputs to a fresh, private staging area.
+    Programmatic entry point for converting OStimNG + selected addon packs to OStimGTA.
 
     Args:
         ref_data: Path to OStimNG/data (base OStimNG).
         packs_dir: Path to directory containing unpacked addon packs (or None).
-        out_dir: An empty staging directory outside the active library.
+        out_dir: Output directory (e.g., <mods>/OStimGTA).
         enabled_packs: Optional iterable/set of pack names (e.g. {"OStim", "OARE"}).
                        None means all discovered packs.
         progress_cb: Optional callback(stage, current, total, message).
         log_cb: Optional callback(line) for log output. Defaults to print().
         workers: Number of parallel worker processes (default: CPU count).
         force: Ignore incremental manifest cache and re-convert all clips.
-        skip_anims: Legacy mode, unsupported for staged builds.
+        skip_anims: Skip .hkx -> .oanim conversion and reuse existing manifest.
         cancel_event: Optional threading.Event for safe cancellation.
 
     Returns:
@@ -1973,8 +2234,6 @@ def run_conversion(
     ref_data_abs = os.path.abspath(ref_data)
     packs_dir_abs = os.path.abspath(packs_dir) if packs_dir and os.path.isdir(packs_dir) else None
     out_dir_abs = os.path.abspath(out_dir)
-    if skip_anims or (os.path.exists(out_dir_abs) and os.listdir(out_dir_abs)):
-        raise ValueError("Conversion requires an empty staging directory.")
     n_workers = max(1, int(workers if workers is not None else (os.cpu_count() or 4)))
 
     base_anim_root = os.path.join(ref_data_abs, "meshes", "actors", "character", "animations", "OStim")
@@ -1983,7 +2242,7 @@ def run_conversion(
 
     enabled_list = sorted(set(enabled_packs)) if enabled_packs is not None else None
 
-    log("Building a new Adult Enterprise library")
+    log("=== OStimNG Multi-Pack -> OStimGTA Asset Conversion Pipeline ===")
     log(f"Base Ref:   {ref_data_abs}")
     log(f"Packs Dir:  {packs_dir_abs or '(disabled)'}")
     log(f"Packs:      {', '.join(enabled_list) if enabled_list is not None else 'ALL'}")
@@ -1994,11 +2253,12 @@ def run_conversion(
     _check_cancel(cancel_event)
     prog("bind_pose", 0, 1, "Building canonical Skyrim bind pose...")
     log("[1/7] Verifying vectorized B-spline evaluator & building canonical Skyrim bind pose...")
-    verify_vectorized_bspline(base_anim_root)
+    checked_spline = verify_vectorized_bspline(base_anim_root)
     bind = build_canonical_bind_pose(base_anim_root)
     diag_report_path = os.path.join(out_dir_abs, "bind_pose_verification.md")
     run_bind_pose_diagnostics(base_anim_root, bind, diag_report_path)
-    log("      Vectorized B-spline check: PASS (< 1e-11 max error)")
+    log("      Vectorized B-spline check: PASS (< 1e-11 max error)" if checked_spline
+        else "      Vectorized B-spline check: N/A (interleaved reference)")
     log(f"      Canonical skyPelvisHeight: {bind.sky_pelvis_height_m:.6f} m")
     log("      Standing & Missionary FK sanity checks: ALL PASS\n")
     prog("bind_pose", 1, 1, "Bind pose verified")
@@ -2020,13 +2280,12 @@ def run_conversion(
     ) = discover_all_pack_sources(ref_data_abs, packs_dir_abs, enabled_packs=enabled_list)
 
     for stem in clips:
-        clean_name(stem)
-    for alias, target, label, looping in all_aliases:
-        clean_name(alias)
-        clean_name(target)
+        _component(stem)
+    for alias, target, _, _ in all_aliases:
+        _component(alias)
+        _component(target)
     for scene in scene_sources:
-        parts(scene.rel_subpath)
-        clean_name(scene.pack)
+        _scene_parts(scene)
     pack_clip_counts = Counter(c.pack for c in clips.values())
     log(f"      Source .hkx scanned (excl. behaviors/fomod/Nemesis/Spawned): {total_hkx_scanned:,}")
     log(f"      Unique target clips to bake: {len(clips):,} (+ {len(all_aliases)} animlist aliases)")
@@ -2058,7 +2317,7 @@ def run_conversion(
         tasks = []
         reused_count = 0
         for stem, cs in sorted(clips.items()):
-            out_path = os.path.join(out_anims_dir, f"{stem}.oanim")
+            out_path = os.path.join(out_anims_dir, f"{_component(stem)}.oanim")
             st_stat = os.stat(cs.hkx_path)
             ann_h = _hash_extra_anns(cs.extra_annotations)
 
@@ -2121,7 +2380,8 @@ def run_conversion(
                             if cancel_event is not None and cancel_event.is_set():
                                 for f in futs:
                                     f.cancel()
-                                pool.shutdown(wait=False, cancel_futures=True)
+                                # O contexto do executor espera os trabalhos em curso
+                                # antes de descartar a pasta temporária deste lote.
                                 raise ConversionCancelled("Conversion cancelled by user")
                             stem, meta, err = fut.result()
                             done += 1
@@ -2175,7 +2435,7 @@ def run_conversion(
             if alias_ev in manifest_anims or target_stem not in manifest_anims:
                 continue
             src_oanim = os.path.join(out_anims_dir, f"{target_stem}.oanim")
-            dst_oanim = os.path.join(out_anims_dir, f"{alias_ev}.oanim")
+            dst_oanim = os.path.join(out_anims_dir, f"{_component(alias_ev)}.oanim")
             shutil.copy2(src_oanim, dst_oanim)
             alias_meta = dict(manifest_anims[target_stem])
             alias_meta["path"] = f"animations/{alias_ev}.oanim"
@@ -2184,6 +2444,13 @@ def run_conversion(
             manifest_anims[alias_ev] = alias_meta
             alias_count += 1
 
+        # Remove any stale .oanim files not in manifest_anims
+        valid_oanim_names = {f"{stem}.oanim" for stem in manifest_anims}
+        stale_removed = 0
+        for fn in os.listdir(out_anims_dir):
+            if fn.lower().endswith(".oanim") and fn.lower() not in valid_oanim_names:
+                os.remove(os.path.join(out_anims_dir, fn))
+                stale_removed += 1
 
         # Parallel round-trip verify EVERY written .oanim file
         _check_cancel(cancel_event)
@@ -2248,8 +2515,8 @@ def run_conversion(
 
         dt_anim = time.perf_counter() - t_anim
         log(
-            f"      Converted and verified {len(clips):,} unique clips "
-            f"(+ {alias_count} aliases = {verified_files:,} .oanim files) in {dt_anim:.1f}s"
+            f"      Converted & verified {len(clips):,} unique clips (+ {alias_count} aliases = {verified_files:,} .oanim files, "
+            f"stale removed={stale_removed}) in {dt_anim:.1f}s"
         )
         log(f"      Bone slot split: {bones_52:,} clips @ 52 bones, {bones_56:,} clips @ 56 bones (XPMSSE)")
         log(f"      Source track counts: {dict(sorted(src_track_dist.items()))}")
@@ -2354,3 +2621,46 @@ def run_conversion(
         "total_out_files": total_out_files,
         "total_out_bytes": total_out_bytes,
     }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Convert OStimNG + user-imported OStim Standalone packs to OStimGTA format")
+    ap.add_argument("--ref-data", required=True, help="Path to _ref/OStimNG/data")
+    ap.add_argument(
+        "--packs-dir",
+        default="",
+        help="Optional folder containing add-on packs. Omit to convert the OStimNG base only.",
+    )
+    ap.add_argument("--out-dir", required=True, help="Path to dist/OStimGTA")
+    ap.add_argument(
+        "--packs",
+        default="",
+        help="Optional comma-separated subset of packs to convert (e.g. OStim,OARE). Empty = all.",
+    )
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 8)), help="Parallel workers")
+    ap.add_argument("--skip-anims", action="store_true", help="Skip .hkx -> .oanim conversion")
+    ap.add_argument("--force", action="store_true", help="Force re-conversion of all .oanim files (ignore incremental cache)")
+    args = ap.parse_args()
+
+    enabled = [p.strip() for p in args.packs.split(",") if p.strip()] if args.packs else None
+    try:
+        run_conversion(
+            ref_data=args.ref_data,
+            packs_dir=args.packs_dir,
+            out_dir=args.out_dir,
+            enabled_packs=enabled,
+            workers=args.workers,
+            force=args.force,
+            skip_anims=args.skip_anims,
+        )
+    except ConversionCancelled:
+        print("Cancelled.", flush=True)
+        sys.exit(130)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    main()

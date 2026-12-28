@@ -49,6 +49,8 @@ namespace AdultEnterprise.Setup
             foreach (string item in Items(source))
             {
                 string relative = item.Substring(source.Length + 1);
+                // Only the root file is personal. A nested JSON may define a scene.
+                if (Names.Equals(relative, "favorites.json")) continue;
                 string parent = temp;
                 string[] parts = relative.Split('\\');
                 for (int i = 0; i + 1 < parts.Length; ++i)
@@ -61,7 +63,7 @@ namespace AdultEnterprise.Setup
                 using (var input = File.OpenRead(item))
                 using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     input.CopyTo(output);
-                if (++n % 250 == 0) progress?.Invoke("Copying local files…  " + n);
+                if (++n % 250 == 0) progress?.Invoke("Copiando dados locais…  " + n);
             }
             Assess(temp, false, progress);
             // This library belongs to the player, even after rollback.
@@ -78,7 +80,7 @@ namespace AdultEnterprise.Setup
         internal static Map Assess(string root, bool full, Action<string> progress)
         {
             Require(IsDirectory(root), "content_missing");
-            progress?.Invoke("Checking library folders…");
+            progress?.Invoke("Verificando a estrutura da biblioteca…");
             var definitions = new List<string>();
             var clips = new List<string>();
             string scenes = Path.Combine(root, "data", "scenes") + @"\";

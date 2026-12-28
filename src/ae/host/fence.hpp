@@ -25,14 +25,19 @@ public:
 // A delayed pose job can only acknowledge its own binding. A stale receipt ages out even
 // if the actor reference is still valid and no new binding has been requested.
 class PoseReceipts {
-    std::atomic<uint64_t> seen[2]{};
+    static constexpr unsigned capacity=8; // Manual playback slots, not the consumer ABI.
+    static constexpr uint32_t lifetime=4;
+    std::atomic<uint64_t> seen[capacity]{};
     std::atomic<uint32_t> frame{};
     uint32_t serial{};
 public:
     uint32_t bind() noexcept { return ++serial; }
     void advance() noexcept { frame.fetch_add(1,std::memory_order_relaxed); }
+    // A paused script can resume with the very same frame counter. Require
+    // a fresh application for each binding before confirming playback again.
+    void discontinuity() noexcept { frame.fetch_add(lifetime+1,std::memory_order_relaxed); }
     void applied(int slot,uint32_t binding,int authored) noexcept {
-        if ((slot!=0 && slot!=1) || !binding || authored<=0) return;
+        if (unsigned(slot)>=capacity || !binding || authored<=0) return;
         auto receipt=(uint64_t(binding)<<32) | frame.load(std::memory_order_relaxed);
         auto prior=seen[slot].load(std::memory_order_relaxed);
         while ((uint32_t(prior>>32)<binding || (uint32_t(prior>>32)==binding &&
@@ -41,10 +46,10 @@ public:
                                                  std::memory_order_relaxed)) {}
     }
     bool recent(int slot,uint32_t binding) const noexcept {
-        if (!binding || (slot!=0 && slot!=1)) return false;
+        if (!binding || unsigned(slot)>=capacity) return false;
         auto receipt=seen[slot].load(std::memory_order_acquire);
         return uint32_t(receipt>>32)==binding &&
-               frame.load(std::memory_order_relaxed)-uint32_t(receipt)<=4;
+               frame.load(std::memory_order_relaxed)-uint32_t(receipt)<=lifetime;
     }
 };
 }

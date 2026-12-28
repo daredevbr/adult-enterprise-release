@@ -10,6 +10,8 @@ struct ActivityControls {
 
     ae::runtime::Release release;
     U32 group{};
+    void* groupContext{};
+    bool interrupted{};
     bool cancel{},pt{};
     bool ending{}; // Explicit "End scene" menu choice, never a key event.
     enum class KeyEdge : U32 { None, Press, Suppress };
@@ -17,25 +19,47 @@ struct ActivityControls {
     // Only one commission can own keyboard input. Preserve a short tap between
     // frames, without accepting a key pressed before release or in a submenu.
     inline static std::atomic<Shortcut> endEdge{Shortcut{0,KeyEdge::None}};
+    // The keyboard callback must never read the script-owned configuration.
+    inline static std::atomic<U32> endDirection{Input::Left};
+    static void bindEnd(U32 button) {
+        endDirection.store(Input::direction(button),std::memory_order_release);
+    }
+    static bool reservedEndKey(DWORD key) {
+        switch (endDirection.load(std::memory_order_acquire)) {
+        case Input::Left:  return key==VK_GAMEPAD_DPAD_LEFT;
+        case Input::Right: return key==VK_GAMEPAD_DPAD_RIGHT;
+        case Input::Down:  return key==VK_GAMEPAD_DPAD_DOWN;
+        default: return false;
+        }
+    }
     // The script is the only writer of the revision. A callback that was
     // checking the foreground during revocation must not arm the next owner.
     static void forgetKey() { endEdge.store({endEdge.load().revision+1,KeyEdge::None}); }
     static void keyEvent(DWORD key,bool repeat,bool up) {
         if (!key || repeat || up || key!=g_keys.endScene.load(std::memory_order_relaxed)) return;
         auto before=endEdge.load();
-        const auto event=desktopFocused() && mainPanel() ? KeyEdge::Press : KeyEdge::Suppress;
+        const auto event=desktopFocused() && mainPanel(false) ? KeyEdge::Press : KeyEdge::Suppress;
         endEdge.compare_exchange_strong(before,{before.revision,event});
     }
     uint64_t retry{};
 
-    static bool mainPanel() {
-        auto panel=g_ui.currentPanel();
-        return panel==ui::UiPanel::NONE || panel==ui::UiPanel::HUD_ONLY || panel==ui::UiPanel::SCENE_MENU;
+    static bool mainPanel(bool pad=true) {
+        const auto panel=g_ui.currentPanel();
+        if (panel!=ui::UiPanel::SCENE_MENU)
+            return panel==ui::UiPanel::NONE || panel==ui::UiPanel::HUD_ONLY;
+        return !pad || g_ui.sceneRoot();
+    }
+    void discardHold() {
+
+        if (controls.holding) g_ui.extraLeft(false,false,static_cast<uint16_t>(controls.lastEnd));
+
+        controls.clear();
     }
     void close() {
         forgetKey();
+        discardHold();
         vise_gameui_api_v1 ui{};
-        if (group && ae::game::Generation::interfaceForPrompts(ui))
+        if (group && ae::game::Generation::interfaceForPrompts(ui) && ui.ctx==groupContext)
             ui.group_close(ui.ctx,group);
         *this={};
     }
@@ -74,6 +98,14 @@ struct ActivityControls {
             block("INPUT_PHONE"); block("INPUT_CELLPHONE_LEFT");
             block("INPUT_GAME_MENU_LEFT"); block("INPUT_FRONTEND_LEFT");
         }
+        if (buttons&Input::Right) {
+            block("INPUT_PHONE"); block("INPUT_CELLPHONE_RIGHT");
+            block("INPUT_GAME_MENU_RIGHT"); block("INPUT_FRONTEND_RIGHT");
+        }
+        if (buttons&Input::Down) {
+            block("INPUT_PHONE"); block("INPUT_CELLPHONE_DOWN");
+            block("INPUT_GAME_MENU_DOWN"); block("INPUT_FRONTEND_DOWN");
+        }
         if (buttons&Input::A) {
             block("INPUT_CELLPHONE_SELECT"); block("INPUT_GAME_MENU_ACCEPT"); block("INPUT_FRONTEND_ACCEPT");
         }
@@ -109,17 +141,26 @@ struct ActivityControls {
     }
     U32 prompt(const ae::runtime::Plan& plan,uint64_t activeMs) {
         vise_gameui_api_v1 ui{};
-        if (!ae::game::Generation::interfaceForPrompts(ui)) return 0;
+        if (!ae::game::Generation::interfaceForPrompts(ui)) {
+            interrupted=true;
+            return 0;
+        }
+        // IDs are scoped to the current GameUI. A choice queued during loss of
+        // service must never be applied on recovery, even with the same context.
+        if (group && groupContext!=ui.ctx) { group=0; retry=0; }
+        groupContext=ui.ctx;
         const auto& r=plan.req;
         const bool localPt=plan.language==AE_LANG_PT || (!plan.language && i18n::getLang()==i18n::Lang::PT);
         const bool before=r.kind==AE_SEATED && activeMs<r.holdAfterMs;
-        if (group && (cancel!=before || pt!=localPt)) {
+        if (group && (interrupted || cancel!=before || pt!=localPt)) {
             ui.group_close(ui.ctx,group);
             group=0; retry=0;
         }
+        interrupted=false;
         const auto now=GetTickCount64();
         if (!group && now>=retry) {
             auto labels=ae::runtime::labels(r.kind,localPt,r.holdAfterMs,activeMs);
+            if (r.kind==AE_PAIR_DANCE && plan.steps.size()<2) labels.second=nullptr;
             const char* list[]{labels.first,labels.second};
             if (ui.group_show(ui.ctx,"",list,labels.second?2u:1u,&group)!=VISE_OK) {
                 group=0;
@@ -147,8 +188,20 @@ struct ActivityControls {
         f.pad=getPadState(&pad)!=FALSE;
         f.buttons=pad.buttons;
         f.trigger=pad.leftTrigger>30 || pad.rightTrigger>30;
-        f.main=kind!=AE_EXTRA || mainPanel();
+        f.main=kind!=AE_EXTRA || mainPanel(false);
         if (kind==AE_EXTRA) {
+
+            // A subpage keeps its navigation. Keyboard End retains its earlier scope.
+            f.endButton=g_cfg.bindings.endButton();
+            bindEnd(f.endButton);
+            if (!mainPanel()) f.endButton=0;
+
+
+
+
+            f.ticket=s.ticket;
+            f.generation=s.generation;
+            f.panel=static_cast<U32>(g_ui.currentPanel());
             if (f.main) {
                 for (int groupIndex:{0,2})
                     vh::invoke<void>(ae::game::ids::DISABLE_CONTROL_ACTION,groupIndex,joaat("INPUT_PHONE"),TRUE);
@@ -184,7 +237,24 @@ struct ActivityControls {
 
         }
         release.remember(f);
-        if (std::exchange(ending,false) && f.main) return Controls::Stop;
-        return controls.sample(kind,f);
+        if (std::exchange(ending,false) && f.main) {
+            discardHold();
+            return Controls::Stop;
+        }
+
+        const bool wasHolding=controls.holding;
+        const auto priorDirection=controls.lastEnd;
+        const bool tap=wasHolding && controls.sameExtra(f) && f.main && f.pad &&
+                       !f.keyDown && !f.trigger && !f.buttons &&
+                       f.time-controls.last<=250 && f.time-controls.started<1000;
+
+        auto action=controls.sample(kind,f);
+
+        if (kind==AE_EXTRA && controls.holding!=wasHolding)
+            g_ui.extraLeft(controls.holding,tap && action==Controls::None,
+                           static_cast<uint16_t>(controls.holding?f.endButton:priorDirection));
+
+        if (action==Controls::Next && kind==AE_PAIR_DANCE && plan.steps.size()<2) return Controls::None;
+        return action;
     }
 };

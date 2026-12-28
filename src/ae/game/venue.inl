@@ -13,6 +13,71 @@ struct GameVenue final : ae::runtime::Venue {
     static bool samePed(AeActor a) {
         return ref(a).valid() && nat::doesEntityExist(ref(a)) && nat::getEntityModel(ref(a))==a.model;
     }
+    static bool pairAvailable() {
+        using namespace ae::game::ids;
+        for (auto id:{IS_PED_ON_FOOT,IS_PED_RAGDOLL,IS_PED_FALLING,IS_PED_SWIMMING,IS_PED_FLEEING,
+                      IS_PED_GETTING_INTO_A_VEHICLE,IS_PED_IN_COMBAT,IS_PED_USING_ANY_SCENARIO,
+                      IS_PED_CUFFED,_GET_PARTNER_PED,GET_ENTITY_ANIM_CURRENT_TIME,
+                      nid::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,nid::GET_SHAPE_TEST_RESULT,
+                      nid::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE})
+            if (!nativeExists(id)) return false;
+        return true;
+    }
+    bool dancePair(AeActor active,AeActor guest) override {
+        using namespace ae::game::ids;
+        if (!samePed(active) || !samePed(guest) || nat::playerPedId()!=ref(active) ||
+            nat::isPedAPlayer(ref(guest)) || vh::invoke<Ped>(_GET_PARTNER_PED)==ref(guest)) return false;
+        // The consumer remains responsible for its own reservation of the consenting guest.
+        // This port never obtains ownership or clears another script's tasks.
+        for (auto who:{ref(active),ref(guest)}) {
+            if (!vh::invoke<BOOL>(IS_PED_ON_FOOT,who) || vh::invoke<BOOL>(IS_PED_IN_COMBAT,who,Ped{}) ||
+                vh::invoke<BOOL>(IS_PED_USING_ANY_SCENARIO,who,FALSE)) return false;
+            for (auto id:{IS_PED_GETTING_INTO_A_VEHICLE,IS_PED_RAGDOLL,IS_PED_SWIMMING,
+                          IS_PED_FLEEING,IS_PED_FALLING,IS_PED_CUFFED})
+                if (vh::invoke<BOOL>(id,who)) return false;
+        }
+        return true;
+    }
+    bool turn(AeActor who,float yaw) override {
+        if (!samePed(who) || !std::isfinite(yaw)) return false;
+        nat::setEntityHeading(ref(who),yaw);
+        return true;
+    }
+    bool clearFloor(const AePlace& place,AePoint a,AePoint b) override {
+
+
+
+        const float dx=b.x-a.x,dy=b.y-a.y;
+        const auto length=std::hypot(dx,dy);
+        if (!(length>.0f)) return false;
+        const auto mid=AePoint{a.x+dx*.5f,a.y+dy*.5f,(a.z+b.z)*.5f};
+        for (auto p:{a,mid,b}) {
+            float floor{};
+            Vector3 normal{};
+            if (!nat::getGroundZAndNormal(vector(p),floor,&normal) ||
+                !(std::abs(floor-place.floorZ)<=.12f && normal.z>=.96f && normal.z<=1.01f))
+                return false;
+        }
+        // Fixed budget at launch, at a step change and twice per second while active.
+        // These six probes complement the surveyed room bounds and the current ped census.
+        const float ux=dx/length,uy=dy/length;
+        auto at=[&](AePoint root,float forward,float side,float height) {
+            return Vector3{root.x+ux*forward-uy*side,root.y+uy*forward+ux*side,place.floorZ+height};
+        };
+        constexpr int worldAndProps=1|16;
+        for (float h:{.42f,1.05f}) for (float offset:{-.42f,0.f,.42f}) {
+            const auto probe=nat::startSyncLosProbe(at(a,-.32f,offset,h),at(b,.32f,offset,h),
+                                                    worldAndProps,{},4);
+            bool hit{};
+            Entity entity{};
+            Vector3 end{},normal{};
+            if (!probe || nat::getShapeTestResult(probe,hit,end,normal,entity)!=2 || hit) return false;
+        }
+
+
+
+        return true;
+    }
     static Entity storyIndex(Ped ped,U32 key) {
         using namespace ae::game::ids;
         // READY describes configuration. Require a reversible live binding.
@@ -90,12 +155,18 @@ struct GameVenue final : ae::runtime::Venue {
     void freeze(AeActor a,bool frozen) override {
         if (samePed(a)) nat::freezeEntityPosition(ref(a),frozen);
     }
+    std::optional<U32> scriptThread() override {
+        constexpr auto id=ae::game::ids::GET_ID_OF_THIS_THREAD;
+        if (!nativeExists(id)) return {};
+        return vh::invoke<U32>(id);
+    }
     void move(AeActor a,AePose pose) override {
         if (!samePed(a)) return;
         vh::invoke<void>(ae::game::ids::SET_ENTITY_COORDS_NO_OFFSET,ref(a),vector(pose.at),
                          FALSE,FALSE,FALSE,-1.f);
         nat::setEntityHeading(ref(a),pose.yaw);
     }
+
 
 
 

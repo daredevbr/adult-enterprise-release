@@ -5,8 +5,10 @@ from pathlib import Path
 import shutil
 import threading
 
+import packs
+from tools.ae_addons import assembly, mixed as inputs
 from game import VERSION, installation, locked, verify_catalog, exists
-from packs import Problem, clean_name, import_pack, require, checked
+from packs import Problem, clean_name, require, checked
 from storage import Store, validate_packs, receipt, verify_unchanged, clear_scratch
 
 STEPS = {"bind_pose": "Checking the base skeleton", "discover": "Finding scenes",
@@ -36,6 +38,8 @@ def copy_credits(items, roots, stage):
         if (root / "_notices").is_dir():
             for f in (root / "_notices").iterdir():
                 shutil.copyfile(f, dest / f.name)
+        if assembly.write_credits(item, root, dest, packs):
+            continue
         (dest / "CONVERSION.txt").write_text(
             f"Converted locally by AE Animation Manager {VERSION}.\n"
             "Motion retargeted from HKX to OANM v2. Compatible scenes normalized.\n"
@@ -51,22 +55,26 @@ def assemble(store, stage, items, progress, cancel, workers):
     from bake_contacts import bake_dist
 
     validate_packs(items)
+    if items[0].get("adopted"):
+        return inputs.assemble(store, stage, items, progress, cancel, workers)
     paths = [store.cache(item) for item in items]
+    legacy, extras = assembly.partition(items, paths, packs)
     convert.GENERIC_PACKS.clear()
     convert.PACK_ORDER[:] = ["OStim"]
     convert._spawn_variant_cache.clear()
-    for item in items[1:]:
+    for item in legacy[1:]:
         convert.register_generic_pack(item["label"], item["id"])
     require("[" not in str(store.root) and "]" not in str(store.root),
             "Use an installation folder without square brackets for this build.")
     try:
-        info = convert.run_conversion(
+        info = convert.run_conversion_offline(
             str(paths[0]), str(store.sources), str(stage),
-            enabled_packs=[s["label"] for s in items], workers=workers, force=True,
+            enabled_packs=[s["label"] for s in legacy], workers=workers, force=True,
             progress_cb=lambda tag, i, n, msg: progress(STEPS.get(tag, "Building the library"), i, n),
             log_cb=no_progress, cancel_event=cancel)
     except convert.ConversionCancelled as exc:
         raise Problem("Cancelled. Your active library is unchanged.") from exc
+    assembly.combine(stage, extras, info, packs, progress)
     counts = {label: detail["total"] for label, detail in info["pack_stats"].items()}
     for item in items:
         require(counts.get(item["label"], 0) > 0,
@@ -102,7 +110,7 @@ def apply(store, *, base=None, add=(), remove=(), replace=False, rebuild=False,
                 "Select a ZIP or extracted pack outside the game folder.")
         incoming = tx / "pack"
         check("Checking source files", 0, 0)
-        uid = import_pack(folder, incoming, base=primary, progress=check)
+        uid = inputs.import_source(folder, incoming, base=primary, progress=check, packs=packs)
         store.archive_source(incoming, uid)
         return dict(id=uid, name=clean_name(folder.name), label="OStim" if primary else "Pack_" + uid[:12])
 
@@ -126,6 +134,10 @@ def apply(store, *, base=None, add=(), remove=(), replace=False, rebuild=False,
         check("Verifying source packs", 0, 0)
         summary = assemble(store, tx / "new", items, check, cancel, workers)
         check("Saving previous library", 0, 0)
+        import storage
+        from tools.ae_addons import voice_library
+        voice_library.preserve(store, tx / 'new', current, summary, storage=storage, packs=packs)
+        inputs.before_commit(store, items)
         store.commit(tx, old, items, summary)
         return store.status()
     except BaseException:

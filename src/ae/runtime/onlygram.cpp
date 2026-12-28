@@ -12,8 +12,8 @@
 
 namespace ae::og {
 namespace {
-constexpr Id expiry=1500;
-constexpr U32 flags=AE_OG_UNREAD|AE_OG_LANGUAGE_KEY|AE_OG_UNLOCKED|AE_OG_SUSPEND;
+constexpr U32 appFlags=AE_OG_APP|AE_OG_NO_THREAD|AE_OG_PROGRESS;
+constexpr U32 flags=AE_OG_UNREAD|AE_OG_LANGUAGE_KEY|AE_OG_UNLOCKED|AE_OG_SUSPEND|appFlags;
 constexpr U32 rowFlags=AE_OG_BACK_ROW|AE_OG_MARKED|AE_OG_DISABLED;
 
 bool copyText(std::string& dest,const char* source,size_t limit,bool required=false) {
@@ -28,7 +28,11 @@ bool copyText(std::string& dest,const char* source,size_t limit,bool required=fa
     });
 }
 bool copyPage(const AeOgView& v,Page& p) {
-    if (v.reserved || (v.flags&~flags) || (v.language!=AE_LANG_EN && v.language!=AE_LANG_PT) ||
+    const bool app=v.flags&AE_OG_APP;
+    if (((v.flags&appFlags) && v.channel!=AE_OG_WI) ||
+        (app && (!v.visit || !(v.flags&AE_OG_UNLOCKED) || v.bubbleCount)) ||
+        ((v.flags&AE_OG_PROGRESS) ? (!app || v.reserved>100) : v.reserved!=0) ||
+        (v.flags&~flags) || (v.language!=AE_LANG_EN && v.language!=AE_LANG_PT) ||
         v.rowCount>AE_OG_MAX_ROWS || v.bubbleCount>AE_OG_MAX_BUBBLES ||
         (v.rowCount && !v.rows) || (v.bubbleCount && !v.bubbles) ||
         (v.visit==0)!=(v.page==0) || (v.visit==0 && (v.rowCount || v.bubbleCount))) return false;
@@ -39,6 +43,7 @@ bool copyPage(const AeOgView& v,Page& p) {
     p.revision=v.page;
     p.lang=v.language;
     p.flags=v.flags;
+    p.progress=v.reserved;
     bool selected=v.rowCount==0 && !v.selected;
     p.rows.reserve(v.rowCount);
     for (U32 i=0;i<v.rowCount;++i) {
@@ -116,13 +121,13 @@ void Router::clear(bool lost) noexcept {
         slots[owner-1].page.revision=0;
     }
     owner=origin=exit=neutral=0;
-    visit=0;
+    visit=exitSince=0;
     shown=held=false;
 }
 void Router::open(U32 channel,U32 source) noexcept {
     if (!channel || channel>capacity) return;
     auto& e=slots[channel-1];
-    if (!e.visible() || e.pending.kind || (source==AE_OG_SHORTCUT && !e.enabled())) return;
+    if (e.pending.kind || !(source==AE_OG_SHORTCUT ? e.enabled() : e.inInbox())) return;
     owner=channel;
     origin=source;
     visit=++serial;
@@ -134,15 +139,16 @@ void Router::inbox() noexcept {
     shown=true;
     origin=AE_OG_INBOX;
     neutral=2;
-    if (cursor && slots[cursor-1].visible()) return;
+    if (cursor && slots[cursor-1].inInbox()) return;
     cursor=0;
-    for (U32 i=0;i<capacity;++i) if (slots[i].visible()) { cursor=i+1; break; }
+    for (U32 i=0;i<capacity;++i) if (slots[i].inInbox()) { cursor=i+1; break; }
 }
-void Router::back(U32 mode) noexcept {
+void Router::back(U32 mode,Id now) noexcept {
     exit=mode;
+    exitSince=now;
     neutral=2;
 }
-void Router::navigate(U32 key) {
+void Router::navigate(U32 key,Id now) {
     if (owner) {
         auto& e=slots[owner-1];
         if (!e.page.revision || e.pending.kind) return;
@@ -156,12 +162,12 @@ void Router::navigate(U32 key) {
         e.backKey=backKey;
         return;
     }
-    if (key==AE_OG_BACK || (key==AE_OG_ACCEPT && !cursor)) { back(AE_OG_EXIT); return; }
+    if (key==AE_OG_BACK || (key==AE_OG_ACCEPT && !cursor)) { back(AE_OG_EXIT,now); return; }
     if (key==AE_OG_ACCEPT) { open(cursor,AE_OG_INBOX); return; }
     if (key!=AE_OG_DOWN && key!=AE_OG_UP) return;
     do {
         cursor=(cursor+(key==AE_OG_DOWN?1u:capacity))%(capacity+1);
-    } while (cursor && !slots[cursor-1].visible());
+    } while (cursor && !slots[cursor-1].inInbox());
 }
 int Router::present(Id handle,const AeOgView& v,AeOgEvent& out) {
     runtime::Environment env{};
@@ -188,9 +194,10 @@ int Router::present(Id handle,const AeOgView& v,AeOgEvent& out) {
         return AE2_STALE;
     Page page;
     if (!copyPage(v,page)) return AE2_INVALID;
+    const bool switching=here && v.page && e.page.revision && ((page.flags^e.page.flags)&AE_OG_APP);
     // A client cannot silently change which action a sampled button means.
     if (here && v.page && v.page==e.page.revision) {
-        if (page.selected!=e.page.selected || page.rows.size()!=e.page.rows.size()) return AE2_STALE;
+        if (switching || page.selected!=e.page.selected || page.rows.size()!=e.page.rows.size()) return AE2_STALE;
         for (size_t i=0;i<page.rows.size();++i)
             if (page.rows[i].id!=e.page.rows[i].id || page.rows[i].flags!=e.page.rows[i].flags)
                 return AE2_STALE;
@@ -212,7 +219,15 @@ int Router::present(Id handle,const AeOgView& v,AeOgEvent& out) {
     e.handle=handle;
     e.updated=env.now;
     e.page=std::move(page);
-    if (here && (!e.visible() || (origin==AE_OG_SHORTCUT && !e.enabled()) || busy || !env.focused))
+    // A link changes applications within the same VISE overlay. Neither a
+    // sampled Back nor a held Accept belongs to the newly opened application.
+    if (switching && !exit) {
+        neutral=2;
+        e.pending={};
+        e.backKey=false;
+    }
+    if (here && (!e.visible() || (origin==AE_OG_SHORTCUT && !e.enabled()) ||
+        (origin==AE_OG_INBOX && !e.inInbox() && !(v.flags&AE_OG_APP)) || busy || !env.focused))
         clear(true);
     // A physical Back on a changing list still belongs to the last visible
     // screen. Never retarget it or preserve an old Accept on a "Back" row.
@@ -244,7 +259,7 @@ int Router::leave(Id handle,Id token,Id revision,U32 mode) {
     if (!owner || !token || !revision || visit!=token || slots[owner-1].handle!=handle ||
         revision!=slots[owner-1].page.revision) return AE2_STALE;
     if (exit || busy) return AE2_BUSY;
-    back(mode);
+    back(mode,env.now);
     return AE2_OK;
 }
 void Router::step(const Frame& f) {
@@ -259,30 +274,39 @@ void Router::step(const Frame& f) {
         clear(true);
         return;
     }
-    bool any=false;
+    bool any=false,threads=false;
     for (auto& e:slots) {
-        if (e.handle && env.now-e.updated>expiry) remove(e.handle);
+        if (e.handle && env.now-e.updated>runtime::timeouts::page) remove(e.handle);
         any|=e.visible();
+        threads|=e.inInbox();
     }
     if (!any || !phone || f.foreign || busy || !focus || (owner && !slots[owner-1].visible())) {
         clear(true);
         return;
     }
+    // A stuck controller must not hold phone capture indefinitely. LOST
+    // cancels the queued intention. CLOSED still requires physical release.
+    if (exit && env.now-exitSince>=runtime::timeouts::releasePhone) {
+        clear(true);
+        return;
+    }
     if (!shown) {
-        if (f.launch==AE_OG_INBOX) inbox();
+        if (f.launch==AE_OG_INBOX && threads) inbox();
         else if (f.launch==AE_OG_SHORTCUT) open(f.shortcut,AE_OG_SHORTCUT);
         if (shown) held=f.key!=0;
         return;
     }
-    if (!owner && cursor && !slots[cursor-1].visible()) inbox();
+    if (!owner && !threads) { clear(true); return; }
+    if (!owner && cursor && !slots[cursor-1].inInbox()) inbox();
     if (f.key) {
-        if (!held && !neutral && !exit) navigate(f.key);
+        if (!held && !neutral && !exit) navigate(f.key,env.now);
         held=true;
         return;
     }
     held=false;
     if (neutral && !--neutral && exit) {
-        const bool toInbox=origin==AE_OG_INBOX && exit==AE_OG_RETURN;
+        const bool toInbox=threads && origin==AE_OG_INBOX && exit==AE_OG_RETURN &&
+                           (!owner || !(slots[owner-1].page.flags&AE_OG_APP));
         clear(false);
         if (toInbox) inbox();
     }
